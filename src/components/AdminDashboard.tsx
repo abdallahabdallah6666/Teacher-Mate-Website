@@ -219,7 +219,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
   const [newUserForm, setNewUserForm] = useState({
     fullName: '',
     email: '',
-    password: 'teacher123',
+    password: '',
     role: 'user',
     phone: '',
     wilaya: '16 - الجزائر / Alger',
