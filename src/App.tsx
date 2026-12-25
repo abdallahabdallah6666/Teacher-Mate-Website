@@ -78,6 +78,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    void fetch('/api/auth/admin-logout', { method: 'POST' }).catch(() => undefined);
     setUser(null);
     setCurrentView('landing');
   };
