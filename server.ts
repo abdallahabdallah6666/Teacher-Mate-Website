@@ -904,7 +904,8 @@ async function callLicenseSeatAPI(
 
 async function revokeLicenseInLicenseSeat(licenseKey: string, reason: string = 'User account deleted by admin'): Promise<{ success: boolean; error?: string }> {
   if (!licenseKey || !licenseKey.trim()) return { success: true };
-  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim() || 'ls_sec_live_teacher_mate_2026';
+  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim();
+  if (!secret) throw new Error('LICENSESEAT_SECRET_KEY is not configured.');
   const productSlug = process.env.LICENSESEAT_PRODUCT_SLUG?.trim() || 'teacher-mate';
 
   console.log(`[LicenseSeat] Revoking remote license key "${licenseKey}" for product "${productSlug}" (Reason: ${reason})`);
@@ -2084,12 +2085,64 @@ app.post("/api/gemini/worksheet", async (req, res) => {
 
 
 
+// Unified desktop AI proxy. The serial key is checked against the website's PostgreSQL-backed license cache.
+app.post("/api/ai/generate", async (req, res) => {
+  try {
+    const licenseKey = typeof req.body?.serialKey === "string" ? req.body.serialKey.trim() : "";
+    const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+    if (!licenseKey || !prompt) return res.status(400).json({ error: "serialKey and prompt are required." });
+    if (licenseKey.length > 160 || prompt.length > AI_MAX_PROMPT_CHARS) return res.status(413).json({ error: "Request exceeds allowed size." });
+
+    const license = dbLicenses.get(licenseKey);
+    if (!license || String(license.status || "").toLowerCase() !== "active") {
+      return res.status(403).json({ error: "License is invalid or inactive." });
+    }
+    if (license.expiresAt) {
+      const expiry = new Date(license.expiresAt);
+      if (!Number.isNaN(expiry.getTime()) && expiry.getTime() < Date.now()) {
+        return res.status(403).json({ error: "License has expired." });
+      }
+    }
+
+    const pool = createPool();
+    await pool.query(`CREATE TABLE IF NOT EXISTS teacher_mate_ai_usage (
+      license_key TEXT NOT NULL,
+      usage_date DATE NOT NULL DEFAULT CURRENT_DATE,
+      request_count INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (license_key, usage_date)
+    )`);
+    const usage = await pool.query(
+      `INSERT INTO teacher_mate_ai_usage (license_key, usage_date, request_count)
+       VALUES ($1, CURRENT_DATE, 1)
+       ON CONFLICT (license_key, usage_date)
+       DO UPDATE SET request_count = teacher_mate_ai_usage.request_count + 1
+       WHERE teacher_mate_ai_usage.request_count < $2
+       RETURNING request_count`,
+      [licenseKey, AI_DAILY_LIMIT]
+    );
+    if (usage.rowCount === 0) return res.status(429).json({ error: "Daily AI request limit reached." });
+
+    const ai = getGeminiClient();
+    const response = await ai.models.generateContent({
+      model: process.env.GEMINI_MODEL || "gemini-2.5-flash",
+      contents: prompt
+    });
+    const generatedText = response.text || "";
+    if (!generatedText) return res.status(502).json({ error: "The AI provider returned an empty response." });
+    return res.json({ success: true, text: generatedText, usage: { dailyLimit: AI_DAILY_LIMIT, requestsToday: Number(usage.rows[0].request_count) } });
+  } catch (error) {
+    console.error("[AI Proxy] Generation failed:", safeError(error));
+    return res.status(500).json({ error: "AI generation is temporarily unavailable." });
+  }
+});
+
 function getLicenseSeatPlanKey(planId: string): string {
   return process.env.LICENSESEAT_PLAN_KEY?.trim() || 'personal-lifetime';
 }
 
 async function createLicenseSeatLicense(order: PaymentOrder, checkoutId: string) {
-  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim() || 'ls_sec_live_teacher_mate_2026';
+  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim();
+  if (!secret) throw new Error('LICENSESEAT_SECRET_KEY is not configured.');
   const productSlug = process.env.LICENSESEAT_PRODUCT_SLUG?.trim() || 'teacher-mate';
   const configuredPlanKey = process.env.LICENSESEAT_PLAN_KEY?.trim();
 
@@ -2646,7 +2699,8 @@ app.post("/api/license/verify", async (req, res) => {
   const cleanEmail = typeof userEmail === 'string' ? userEmail.trim().toLowerCase() : '';
 
   // 1. Query LicenseSeat API first if configured
-  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim() || 'ls_sec_live_teacher_mate_2026';
+  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim();
+  if (!secret) throw new Error('LICENSESEAT_SECRET_KEY is not configured.');
   const productSlug = process.env.LICENSESEAT_PRODUCT_SLUG?.trim() || 'teacher-mate';
   if (secret && productSlug) {
     try {
