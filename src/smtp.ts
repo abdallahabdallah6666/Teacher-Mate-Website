@@ -13,7 +13,7 @@ export interface SmtpConfig {
   fromEmail: string;
 }
 
-const SETTINGS_FILE = path.join(process.cwd(), 'src/db/smtp-settings.json');
+const SETTINGS_FILE = path.join(process.env.DATA_DIR || path.join(process.cwd(), 'data'), 'smtp-settings.json');
 
 export const DEFAULT_SMTP_CONFIG: SmtpConfig = {
   service: 'gmail',
@@ -21,7 +21,7 @@ export const DEFAULT_SMTP_CONFIG: SmtpConfig = {
   port: 587,
   secure: false,
   user: 'teachermatehelp@gmail.com',
-  pass: 'hicl yeie vooq jwxn',
+  pass: '',
   fromName: 'رفيق المعلم الجزائري - Teacher Mate DZ',
   fromEmail: 'teachermatehelp@gmail.com'
 };
