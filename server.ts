@@ -2543,6 +2543,13 @@ async function startServer() {
 
   try {
     await initSolidDatabase();
+    // Migrate legacy plaintext passwords to salted scrypt hashes on startup.
+    for (const user of new Set(dbUsers.values())) {
+      if (user?.password && !String(user.password).startsWith("scrypt$")) {
+        user.password = hashPassword(String(user.password));
+        await persistUser(user);
+      }
+    }
     console.log('[SolidDB] Solid PostgreSQL database successfully loaded and synchronized.');
   } catch (error) {
     console.warn('Could not initialize solid database on startup:', error);
