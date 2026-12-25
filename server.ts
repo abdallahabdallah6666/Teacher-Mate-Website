@@ -14,7 +14,7 @@ import {
   sendAdminNotificationEmailViaNodemailer,
   ADMIN_NOTIFICATION_RECIPIENT
 } from "./src/smtp.ts";
-import { createHmac, randomBytes, randomUUID, timingSafeEqual, scryptSync } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, randomInt, timingSafeEqual, scryptSync } from "node:crypto";
 import { createPool } from "./src/db/index.ts";
 import {
   createPaymentStore,
@@ -136,15 +136,15 @@ import {
   initSolidDatabase
 } from "./src/db/solid-db.ts";
 
-const dbResetCodes = new Map<string, { code: string; expiresAt: number; email: string; verified?: boolean }>();
+const dbResetCodes = new Map<string, { code: string; expiresAt: number; email: string; verified?: boolean; attempts: number }>();
 let paymentStore: PaymentStore;
 
 // Forgot Password Routes
 app.post('/api/auth/forgot-password-code', async (req, res) => {
   const { email } = req.body;
   if (!email || !dbUsers.has(email.toLowerCase())) return res.status(404).json({ error: 'User not found' });
-  const code = Math.floor(100000 + Math.random() * 900000).toString();
-  dbResetCodes.set(email.toLowerCase(), { code, expiresAt: Date.now() + 10 * 60 * 1000, email: email.toLowerCase() });
+  const code = randomInt(100000, 1000000).toString();
+  dbResetCodes.set(email.toLowerCase(), { code, expiresAt: Date.now() + 10 * 60 * 1000, email: email.toLowerCase(), attempts: 0 });
   const result = await sendResetCodeEmailViaNodemailer(email, code);
   if (!result.success) return res.status(500).json({ error: result.error });
   res.json({ success: true });
@@ -153,7 +153,8 @@ app.post('/api/auth/forgot-password-code', async (req, res) => {
 app.post('/api/auth/verify-code', async (req, res) => {
   const { email, code } = req.body;
   const resetData = dbResetCodes.get(email.toLowerCase());
-  if (!resetData || resetData.code !== code || resetData.expiresAt < Date.now()) return res.status(400).json({ error: 'Invalid or expired code' });
+  if (!resetData || resetData.expiresAt < Date.now() || resetData.attempts >= 5) return res.status(400).json({ error: 'Invalid or expired code' });
+  if (String(resetData.code) !== String(code)) { resetData.attempts += 1; return res.status(400).json({ error: 'Invalid or expired code' }); }
   
   resetData.verified = true;
   dbResetCodes.set(email.toLowerCase(), resetData);
@@ -528,6 +529,11 @@ app.post("/api/auth/login", async (req, res) => {
   return res.json({ user: { ...user, password: undefined }, isAdmin });
 });
 
+app.post("/api/auth/admin-logout", (_req, res) => {
+  res.clearCookie("tm_admin", { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "strict", path: "/api/admin" });
+  res.json({ success: true });
+});
+
 app.post("/api/auth/firebase-sync", async (req, res) => {
   try {
     const authHeader = req.headers.authorization;
@@ -748,7 +754,7 @@ app.get("/api/admin/stats", (req, res) => {
 
 // Users Management
 app.get("/api/admin/users", (req, res) => {
-  res.json({ users: Array.from(dbUsers.values()) });
+  res.json({ users: Array.from(dbUsers.values()).map(({ password, ...user }) => user) });
 });
 
 async function callLicenseSeatAPI(
