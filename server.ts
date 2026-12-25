@@ -14,7 +14,8 @@ import {
   sendAdminNotificationEmailViaNodemailer,
   ADMIN_NOTIFICATION_RECIPIENT
 } from "./src/smtp.ts";
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual, scryptSync } from "node:crypto";
+import { createPool } from "./src/db/index.ts";
 import {
   createPaymentStore,
   MemoryPaymentStore,
@@ -51,6 +52,45 @@ dotenv.config();
 
 const app = express();
 const PORT = 3000;
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || "").trim().toLowerCase();
+const ADMIN_SESSION_SECRET = process.env.ADMIN_SESSION_SECRET || "";
+const AI_DAILY_LIMIT = Math.max(1, Number(process.env.AI_DAILY_REQUEST_LIMIT || 30));
+const AI_MAX_PROMPT_CHARS = Math.min(20000, Math.max(1000, Number(process.env.AI_MAX_PROMPT_CHARS || 12000)));
+
+function hashPassword(password: string): string {
+  const salt = randomBytes(16).toString("hex");
+  return `scrypt${salt}${scryptSync(password, salt, 64).toString("hex")}`;
+}
+function verifyPassword(password: string, stored: string): boolean {
+  if (!stored) return false;
+  if (!stored.startsWith("scrypt$")) return stored === password;
+  const [, salt, expected] = stored.split("$");
+  const actual = scryptSync(password, salt, 64);
+  const expectedBuffer = Buffer.from(expected, "hex");
+  return actual.length === expectedBuffer.length && timingSafeEqual(actual, expectedBuffer);
+}
+function signAdminSession(email: string): string {
+  if (!ADMIN_SESSION_SECRET || ADMIN_SESSION_SECRET.length < 32) throw new Error("ADMIN_SESSION_SECRET must be at least 32 characters.");
+  const payload = Buffer.from(JSON.stringify({ email, exp: Date.now() + 8 * 60 * 60 * 1000 })).toString("base64url");
+  const signature = createHmac("sha256", ADMIN_SESSION_SECRET).update(payload).digest("base64url");
+  return `${payload}.${signature}`;
+}
+function verifyAdminSession(token: string): boolean {
+  if (!ADMIN_SESSION_SECRET || ADMIN_SESSION_SECRET.length < 32) return false;
+  const [payload, signature] = token.split(".");
+  if (!payload || !signature) return false;
+  const expected = createHmac("sha256", ADMIN_SESSION_SECRET).update(payload).digest();
+  const supplied = Buffer.from(signature, "base64url");
+  if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) return false;
+  try { const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")); return data.email === ADMIN_EMAIL && data.exp > Date.now(); } catch { return false; }
+}
+function requireAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const raw = String(req.headers.cookie || "").split(";").map(v => v.trim()).find(v => v.startsWith("tm_admin="));
+  if (!verifyAdminSession(raw?.slice("tm_admin=".length) || "")) return res.status(401).json({ error: "Administrator authentication required." });
+  next();
+}
+
+app.use("/api/admin", requireAdmin);
 
 app.use(express.json({
   verify: (req, _res, buffer) => {
@@ -129,7 +169,8 @@ app.post('/api/auth/reset-password', async (req, res) => {
     // Update password in local DB and solid PostgreSQL
     const user = dbUsers.get(email.toLowerCase());
     if (user) {
-      user.password = newPassword;
+      if (typeof newPassword !== 'string' || newPassword.length < 12) return res.status(400).json({ error: 'Password must be at least 12 characters.' });
+      user.password = hashPassword(newPassword);
       dbUsers.set(email.toLowerCase(), user);
       await persistUser(user);
     }
@@ -138,7 +179,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
     
     // Refresh user state after password change
     const updatedUser = dbUsers.get(email.toLowerCase());
-    res.json({ user: updatedUser });
+    res.json({ user: { ...updatedUser, password: undefined } });
   } catch (e: any) {
     console.error('[Auth] Password reset failed:', e);
     res.status(500).json({ error: 'Failed to update password' });
@@ -463,7 +504,7 @@ app.post("/api/auth/register", async (req, res) => {
 
   const cleanEmail = email.trim().toLowerCase();
   
-  const userRole = (cleanEmail.includes('admin') || role === 'admin') ? 'admin' : 'user';
+  const userRole = 'user';
   const regNow = new Date();
   const regExp = new Date(regNow);
   regExp.setFullYear(regExp.getFullYear() + 1);
@@ -472,7 +513,7 @@ app.post("/api/auth/register", async (req, res) => {
     id: `user-${Date.now()}`,
     fullName: fullName.trim(),
     email: cleanEmail,
-    password: password,
+    password: password: hashPassword(password),
     phoneNumber: phoneNumber || '',
     role: userRole,
     wilaya: wilaya || '16 - Algiers',
@@ -509,93 +550,23 @@ app.post("/api/auth/register", async (req, res) => {
 });
 
 app.post("/api/auth/login", async (req, res) => {
-  const { email, password } = req.body;
-  if (!email || !password) {
-    return res.status(400).json({ error: "الرجاء إدخال البريد الإلكتروني وكلمة المرور" });
-  }
-
+  const { email, password } = req.body || {};
+  if (typeof email !== "string" || typeof password !== "string") return res.status(400).json({ error: "Invalid credentials." });
   const cleanEmail = email.trim().toLowerCase();
-  let existingUser = dbUsers.get(cleanEmail);
-
-  // If master admin account credential matched
-  if (cleanEmail === 'abdallahbourrich66@gmail.com' && password === 'abdallah66') {
-    if (!existingUser) {
-      existingUser = {
-        id: 'user-abdallah-66',
-        firstName: 'Abdallah',
-        lastName: 'Bourrich',
-        fullName: 'Abdallah Bourrich',
-        email: 'abdallahbourrich66@gmail.com',
-        password: 'abdallah66',
-        role: 'admin',
-        wilaya: '16 - الجزائر',
-        schoolName: 'الإدارة المركزية - نظام رفيق أستاذ الإنجليزية',
-        primaryGrade: '4AP',
-        licenseKey: 'TC-ALG-ADMIN-MASTER-001',
-        licenseStatus: 'active',
-        licensePlan: 'pro',
-        createdAt: '2026-01-10T10:00:00.000Z',
-        expiresAt: '2027-01-10',
-        amountPaidDZD: 3000,
-        paidVia: 'Chargily Pay v2 (Edahabia/CIB)',
-        maxDevices: 1,
-        invoiceNumber: 'INV-2026-ABD101'
-      };
-      await persistUser(existingUser);
-    } else {
-      existingUser.role = 'admin';
-      existingUser.expiresAt = existingUser.expiresAt || '2027-01-10';
-      existingUser.maxDevices = 1;
-      existingUser.amountPaidDZD = existingUser.amountPaidDZD || 3000;
-      await persistUser(existingUser);
-    }
-    return res.json({ user: existingUser, token: "admin-jwt-token" });
+  const user = dbUsers.get(cleanEmail);
+  if (!user || user.isBlocked || !verifyPassword(password, String(user.password || ""))) {
+    return res.status(401).json({ error: "Invalid email or password." });
   }
-
-  if (existingUser) {
-    if (existingUser.isBlocked) {
-      return res.status(403).json({ error: "تم تعليق هذا الحساب مؤقتاً بواسطة الإدارة المركزية / This account has been temporarily suspended by administration." });
-    }
-    if (existingUser.password && existingUser.password !== password) {
-      return res.status(400).json({ error: "كلمة المرور غير صحيحة" });
-    }
-
-    // Merge real license and payment details
-    let lic = null;
-    if (existingUser.licenseKey && dbLicenses.has(existingUser.licenseKey)) {
-      lic = dbLicenses.get(existingUser.licenseKey);
-    } else {
-      for (const l of dbLicenses.values()) {
-        if (l.userEmail?.toLowerCase() === cleanEmail) {
-          lic = l;
-          break;
-        }
-      }
-    }
-
-    if (lic) {
-      existingUser.licenseKey = lic.key;
-      existingUser.licenseStatus = lic.status || 'active';
-      existingUser.licensePlan = lic.plan || existingUser.licensePlan || 'pro';
-      existingUser.amountPaidDZD = lic.amountDZD;
-      existingUser.promoCode = lic.promoCode;
-      existingUser.discountPercent = lic.discountPercent;
-      existingUser.paidVia = lic.paidVia;
-      existingUser.expiresAt = lic.expiresAt;
-      existingUser.maxDevices = 1;
-      existingUser.invoiceNumber = lic.invoiceNumber || `INV-${lic.id ? lic.id.replace('lic-', '').toUpperCase().slice(0, 10) : '2026-DZ'}`;
-    } else if (existingUser.createdAt && !existingUser.expiresAt) {
-      const cDate = new Date(existingUser.createdAt);
-      const eDate = new Date(cDate);
-      eDate.setFullYear(eDate.getFullYear() + 1);
-      existingUser.expiresAt = eDate.toISOString().split('T')[0];
-      existingUser.maxDevices = 1;
-    }
-
-    return res.json({ user: existingUser, token: "demo-jwt-token" });
+  if (!String(user.password || "").startsWith("scrypt$")) {
+    user.password = hashPassword(password);
+    await persistUser(user);
   }
-
-  return res.status(400).json({ error: "الحساب غير موجود. يرجى الاشتراك وإنشاء حساب جديد أولاً" });
+  const isAdmin = Boolean(ADMIN_EMAIL && cleanEmail === ADMIN_EMAIL && user.role === "admin");
+  if (isAdmin) {
+    const token = signAdminSession(cleanEmail);
+    res.cookie("tm_admin", token, { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "strict", path: "/api/admin", maxAge: 8 * 60 * 60 * 1000 });
+  }
+  return res.json({ user: { ...user, password: undefined }, isAdmin });
 });
 
 app.post("/api/auth/firebase-sync", async (req, res) => {
@@ -632,7 +603,7 @@ app.post("/api/auth/firebase-sync", async (req, res) => {
       const parts = displayName.trim().split(' ');
       const firstName = parts[0] || 'Teacher';
       const lastName = parts.slice(1).join(' ') || 'Educator';
-      const isAdmin = cleanEmail === 'abdallahbourrich66@gmail.com' || cleanEmail.includes('admin');
+      const isAdmin = false;
 
       existingUser = {
         id: uid || `user-${Date.now()}`,
@@ -827,7 +798,8 @@ async function callLicenseSeatAPI(
   planId: string = 'pro',
   extraData?: { phone?: string; wilaya?: string; schoolName?: string; role?: string }
 ): Promise<{ key: string; expiresAt?: string; seatLimit?: number }> {
-  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim() || 'ls_sec_live_teacher_mate_2026';
+  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim();
+  if (!secret) throw new Error('LICENSESEAT_SECRET_KEY is not configured.');
   const productSlug = process.env.LICENSESEAT_PRODUCT_SLUG?.trim() || 'teacher-mate';
   const configuredPlanKey = process.env.LICENSESEAT_PLAN_KEY?.trim();
   
@@ -2751,7 +2723,7 @@ async function startServer() {
   }
 
   try {
-    await initSolidDatabase(initialUser, seedLicensesList[0]);
+    await initSolidDatabase();
     console.log('[SolidDB] Solid PostgreSQL database successfully loaded and synchronized.');
   } catch (error) {
     console.warn('Could not initialize solid database on startup:', error);
