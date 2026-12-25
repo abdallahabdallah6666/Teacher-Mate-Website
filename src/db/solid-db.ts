@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createPool } from './index.ts';
 
-const DB_STORAGE_FILE = path.join(process.cwd(), 'src/db/persistent-db.json');
+const DB_STORAGE_FILE = path.join(process.env.DATA_DIR || path.join(process.cwd(), 'data'), 'persistent-db.json');
 
 // Memory Maps shared with server.ts
 export const dbUsers = new Map<string, any>();
@@ -448,7 +448,7 @@ export async function deleteBlogPostFromDb(id: string): Promise<boolean> {
 // -------------------------------------------------------------
 // MASTER BOOTSTRAP: Load all data from PostgreSQL & sync backup
 // -------------------------------------------------------------
-export async function initSolidDatabase(initialUser: any, initialLicense: any): Promise<void> {
+export async function initSolidDatabase(initialUser?: any, initialLicense?: any): Promise<void> {
   console.log('[SolidDB] Initializing solid database connections and loading data...');
 
   // 1. First, check if disk backup exists to seed historical data if PG is fresh
@@ -481,10 +481,10 @@ export async function initSolidDatabase(initialUser: any, initialLicense: any): 
   }
 
   // Ensure default master admin exists in map
-  if (!dbUsers.has(initialUser.email.toLowerCase())) {
+  if (initialUser?.email && !dbUsers.has(initialUser.email.toLowerCase())) {
     dbUsers.set(initialUser.email.toLowerCase(), initialUser);
   }
-  if (!dbLicenses.has(initialLicense.key)) {
+  if (initialLicense?.key && !dbLicenses.has(initialLicense.key)) {
     dbLicenses.set(initialLicense.key, initialLicense);
   }
 

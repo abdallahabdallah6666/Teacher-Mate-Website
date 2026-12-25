@@ -14,7 +14,8 @@ import {
   sendAdminNotificationEmailViaNodemailer,
   ADMIN_NOTIFICATION_RECIPIENT
 } from "./src/smtp.ts";
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, randomInt, timingSafeEqual, scryptSync } from "node:crypto";
+import { createPool } from "./src/db/index.ts";
 import {
   createPaymentStore,
   MemoryPaymentStore,
@@ -51,6 +52,45 @@ dotenv.config();
 
 const app = express();
 const PORT = 3000;
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || "").trim().toLowerCase();
+const ADMIN_SESSION_SECRET = process.env.ADMIN_SESSION_SECRET || "";
+const AI_DAILY_LIMIT = Math.max(1, Number(process.env.AI_DAILY_REQUEST_LIMIT || 30));
+const AI_MAX_PROMPT_CHARS = Math.min(20000, Math.max(1000, Number(process.env.AI_MAX_PROMPT_CHARS || 12000)));
+
+function hashPassword(password: string): string {
+  const salt = randomBytes(16).toString("hex");
+  return `scrypt${salt}${scryptSync(password, salt, 64).toString("hex")}`;
+}
+function verifyPassword(password: string, stored: string): boolean {
+  if (!stored) return false;
+  if (!stored.startsWith("scrypt$")) return stored === password;
+  const [, salt, expected] = stored.split("$");
+  const actual = scryptSync(password, salt, 64);
+  const expectedBuffer = Buffer.from(expected, "hex");
+  return actual.length === expectedBuffer.length && timingSafeEqual(actual, expectedBuffer);
+}
+function signAdminSession(email: string): string {
+  if (!ADMIN_SESSION_SECRET || ADMIN_SESSION_SECRET.length < 32) throw new Error("ADMIN_SESSION_SECRET must be at least 32 characters.");
+  const payload = Buffer.from(JSON.stringify({ email, exp: Date.now() + 8 * 60 * 60 * 1000 })).toString("base64url");
+  const signature = createHmac("sha256", ADMIN_SESSION_SECRET).update(payload).digest("base64url");
+  return `${payload}.${signature}`;
+}
+function verifyAdminSession(token: string): boolean {
+  if (!ADMIN_SESSION_SECRET || ADMIN_SESSION_SECRET.length < 32) return false;
+  const [payload, signature] = token.split(".");
+  if (!payload || !signature) return false;
+  const expected = createHmac("sha256", ADMIN_SESSION_SECRET).update(payload).digest();
+  const supplied = Buffer.from(signature, "base64url");
+  if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) return false;
+  try { const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")); return data.email === ADMIN_EMAIL && data.exp > Date.now(); } catch { return false; }
+}
+function requireAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const raw = String(req.headers.cookie || "").split(";").map(v => v.trim()).find(v => v.startsWith("tm_admin="));
+  if (!verifyAdminSession(raw?.slice("tm_admin=".length) || "")) return res.status(401).json({ error: "Administrator authentication required." });
+  next();
+}
+
+app.use("/api/admin", requireAdmin);
 
 app.use(express.json({
   verify: (req, _res, buffer) => {
@@ -96,15 +136,15 @@ import {
   initSolidDatabase
 } from "./src/db/solid-db.ts";
 
-const dbResetCodes = new Map<string, { code: string; expiresAt: number; email: string; verified?: boolean }>();
+const dbResetCodes = new Map<string, { code: string; expiresAt: number; email: string; verified?: boolean; attempts: number }>();
 let paymentStore: PaymentStore;
 
 // Forgot Password Routes
 app.post('/api/auth/forgot-password-code', async (req, res) => {
   const { email } = req.body;
   if (!email || !dbUsers.has(email.toLowerCase())) return res.status(404).json({ error: 'User not found' });
-  const code = Math.floor(100000 + Math.random() * 900000).toString();
-  dbResetCodes.set(email.toLowerCase(), { code, expiresAt: Date.now() + 10 * 60 * 1000, email: email.toLowerCase() });
+  const code = randomInt(100000, 1000000).toString();
+  dbResetCodes.set(email.toLowerCase(), { code, expiresAt: Date.now() + 10 * 60 * 1000, email: email.toLowerCase(), attempts: 0 });
   const result = await sendResetCodeEmailViaNodemailer(email, code);
   if (!result.success) return res.status(500).json({ error: result.error });
   res.json({ success: true });
@@ -113,7 +153,8 @@ app.post('/api/auth/forgot-password-code', async (req, res) => {
 app.post('/api/auth/verify-code', async (req, res) => {
   const { email, code } = req.body;
   const resetData = dbResetCodes.get(email.toLowerCase());
-  if (!resetData || resetData.code !== code || resetData.expiresAt < Date.now()) return res.status(400).json({ error: 'Invalid or expired code' });
+  if (!resetData || resetData.expiresAt < Date.now() || resetData.attempts >= 5) return res.status(400).json({ error: 'Invalid or expired code' });
+  if (String(resetData.code) !== String(code)) { resetData.attempts += 1; return res.status(400).json({ error: 'Invalid or expired code' }); }
   
   resetData.verified = true;
   dbResetCodes.set(email.toLowerCase(), resetData);
@@ -129,7 +170,8 @@ app.post('/api/auth/reset-password', async (req, res) => {
     // Update password in local DB and solid PostgreSQL
     const user = dbUsers.get(email.toLowerCase());
     if (user) {
-      user.password = newPassword;
+      if (typeof newPassword !== 'string' || newPassword.length < 12) return res.status(400).json({ error: 'Password must be at least 12 characters.' });
+      user.password = hashPassword(newPassword);
       dbUsers.set(email.toLowerCase(), user);
       await persistUser(user);
     }
@@ -138,52 +180,12 @@ app.post('/api/auth/reset-password', async (req, res) => {
     
     // Refresh user state after password change
     const updatedUser = dbUsers.get(email.toLowerCase());
-    res.json({ user: updatedUser });
+    res.json({ user: { ...updatedUser, password: undefined } });
   } catch (e: any) {
     console.error('[Auth] Password reset failed:', e);
     res.status(500).json({ error: 'Failed to update password' });
   }
 });
-
-// Master admin seed account
-const initialUser = {
-  id: 'user-abdallah-66',
-  firstName: 'Abdallah',
-  lastName: 'Bourrich',
-  fullName: 'Abdallah Bourrich',
-  email: 'abdallahbourrich66@gmail.com',
-  password: 'abdallah66',
-  role: 'admin',
-  wilaya: '16 - الجزائر',
-  schoolName: 'الإدارة المركزية - نظام رفيق أستاذ الإنجليزية',
-  primaryGrade: '4AP',
-  licenseKey: 'TC-ALG-ADMIN-MASTER-001',
-  licenseStatus: 'active',
-  licensePlan: 'pro',
-  createdAt: '2026-01-10T10:00:00.000Z',
-  expiresAt: '2027-01-10',
-  amountPaidDZD: 3000,
-  paidVia: 'Chargily Pay v2 (Edahabia/CIB)',
-  maxDevices: 1,
-  invoiceNumber: 'INV-2026-ABD101'
-};
-
-const seedLicensesList = [
-  {
-    id: 'lic-abdallah-101',
-    key: 'TC-ALG-ADMIN-MASTER-001',
-    userEmail: 'abdallahbourrich66@gmail.com',
-    userName: 'Abdallah Bourrich',
-    plan: 'pro',
-    status: 'active',
-    issuedAt: '2026-01-10',
-    expiresAt: '2027-01-10',
-    paidVia: 'Chargily Pay v2 (Edahabia/CIB)',
-    amountDZD: 3000,
-    maxDevices: 1,
-    invoiceNumber: 'INV-2026-ABD101'
-  }
-];
 
 // Note: Solid Database will be booted asynchronously in startServer()
 
@@ -457,13 +459,13 @@ app.post("/api/auth/register", async (req, res) => {
     return res.status(400).json({ error: "Email and Full Name are required" });
   }
 
-  if (!password || password.length < 6) {
-    return res.status(400).json({ error: "Password must be at least 6 characters" });
+  if (!password || password.length < 12) {
+    return res.status(400).json({ error: "Password must be at least 12 characters" });
   }
 
   const cleanEmail = email.trim().toLowerCase();
   
-  const userRole = (cleanEmail.includes('admin') || role === 'admin') ? 'admin' : 'user';
+  const userRole = 'user';
   const regNow = new Date();
   const regExp = new Date(regNow);
   regExp.setFullYear(regExp.getFullYear() + 1);
@@ -472,7 +474,7 @@ app.post("/api/auth/register", async (req, res) => {
     id: `user-${Date.now()}`,
     fullName: fullName.trim(),
     email: cleanEmail,
-    password: password,
+    password: hashPassword(password),
     phoneNumber: phoneNumber || '',
     role: userRole,
     wilaya: wilaya || '16 - Algiers',
@@ -493,7 +495,6 @@ app.post("/api/auth/register", async (req, res) => {
     eventType: 'account_created',
     fullName: newUser.fullName,
     email: newUser.email,
-    password: password,
     phoneNumber: phoneNumber || '',
     wilaya: newUser.wilaya,
     schoolName: '',
@@ -505,97 +506,32 @@ app.post("/api/auth/register", async (req, res) => {
     timestamp: regNow.toISOString()
   }).catch(err => console.warn('[Admin Notification Error on Register]:', err));
 
-  res.json({ success: true, user: newUser, token: "demo-jwt-token" });
+  res.json({ success: true, user: { ...newUser, password: undefined } });
 });
 
 app.post("/api/auth/login", async (req, res) => {
-  const { email, password } = req.body;
-  if (!email || !password) {
-    return res.status(400).json({ error: "الرجاء إدخال البريد الإلكتروني وكلمة المرور" });
-  }
-
+  const { email, password } = req.body || {};
+  if (typeof email !== "string" || typeof password !== "string") return res.status(400).json({ error: "Invalid credentials." });
   const cleanEmail = email.trim().toLowerCase();
-  let existingUser = dbUsers.get(cleanEmail);
-
-  // If master admin account credential matched
-  if (cleanEmail === 'abdallahbourrich66@gmail.com' && password === 'abdallah66') {
-    if (!existingUser) {
-      existingUser = {
-        id: 'user-abdallah-66',
-        firstName: 'Abdallah',
-        lastName: 'Bourrich',
-        fullName: 'Abdallah Bourrich',
-        email: 'abdallahbourrich66@gmail.com',
-        password: 'abdallah66',
-        role: 'admin',
-        wilaya: '16 - الجزائر',
-        schoolName: 'الإدارة المركزية - نظام رفيق أستاذ الإنجليزية',
-        primaryGrade: '4AP',
-        licenseKey: 'TC-ALG-ADMIN-MASTER-001',
-        licenseStatus: 'active',
-        licensePlan: 'pro',
-        createdAt: '2026-01-10T10:00:00.000Z',
-        expiresAt: '2027-01-10',
-        amountPaidDZD: 3000,
-        paidVia: 'Chargily Pay v2 (Edahabia/CIB)',
-        maxDevices: 1,
-        invoiceNumber: 'INV-2026-ABD101'
-      };
-      await persistUser(existingUser);
-    } else {
-      existingUser.role = 'admin';
-      existingUser.expiresAt = existingUser.expiresAt || '2027-01-10';
-      existingUser.maxDevices = 1;
-      existingUser.amountPaidDZD = existingUser.amountPaidDZD || 3000;
-      await persistUser(existingUser);
-    }
-    return res.json({ user: existingUser, token: "admin-jwt-token" });
+  const user = dbUsers.get(cleanEmail);
+  if (!user || user.isBlocked || !verifyPassword(password, String(user.password || ""))) {
+    return res.status(401).json({ error: "Invalid email or password." });
   }
-
-  if (existingUser) {
-    if (existingUser.isBlocked) {
-      return res.status(403).json({ error: "تم تعليق هذا الحساب مؤقتاً بواسطة الإدارة المركزية / This account has been temporarily suspended by administration." });
-    }
-    if (existingUser.password && existingUser.password !== password) {
-      return res.status(400).json({ error: "كلمة المرور غير صحيحة" });
-    }
-
-    // Merge real license and payment details
-    let lic = null;
-    if (existingUser.licenseKey && dbLicenses.has(existingUser.licenseKey)) {
-      lic = dbLicenses.get(existingUser.licenseKey);
-    } else {
-      for (const l of dbLicenses.values()) {
-        if (l.userEmail?.toLowerCase() === cleanEmail) {
-          lic = l;
-          break;
-        }
-      }
-    }
-
-    if (lic) {
-      existingUser.licenseKey = lic.key;
-      existingUser.licenseStatus = lic.status || 'active';
-      existingUser.licensePlan = lic.plan || existingUser.licensePlan || 'pro';
-      existingUser.amountPaidDZD = lic.amountDZD;
-      existingUser.promoCode = lic.promoCode;
-      existingUser.discountPercent = lic.discountPercent;
-      existingUser.paidVia = lic.paidVia;
-      existingUser.expiresAt = lic.expiresAt;
-      existingUser.maxDevices = 1;
-      existingUser.invoiceNumber = lic.invoiceNumber || `INV-${lic.id ? lic.id.replace('lic-', '').toUpperCase().slice(0, 10) : '2026-DZ'}`;
-    } else if (existingUser.createdAt && !existingUser.expiresAt) {
-      const cDate = new Date(existingUser.createdAt);
-      const eDate = new Date(cDate);
-      eDate.setFullYear(eDate.getFullYear() + 1);
-      existingUser.expiresAt = eDate.toISOString().split('T')[0];
-      existingUser.maxDevices = 1;
-    }
-
-    return res.json({ user: existingUser, token: "demo-jwt-token" });
+  if (!String(user.password || "").startsWith("scrypt$")) {
+    user.password = hashPassword(password);
+    await persistUser(user);
   }
+  const isAdmin = Boolean(ADMIN_EMAIL && cleanEmail === ADMIN_EMAIL && user.role === "admin");
+  if (isAdmin) {
+    const token = signAdminSession(cleanEmail);
+    res.cookie("tm_admin", token, { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "strict", path: "/api/admin", maxAge: 8 * 60 * 60 * 1000 });
+  }
+  return res.json({ user: { ...user, password: undefined }, isAdmin });
+});
 
-  return res.status(400).json({ error: "الحساب غير موجود. يرجى الاشتراك وإنشاء حساب جديد أولاً" });
+app.post("/api/auth/admin-logout", (_req, res) => {
+  res.clearCookie("tm_admin", { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "strict", path: "/api/admin" });
+  res.json({ success: true });
 });
 
 app.post("/api/auth/firebase-sync", async (req, res) => {
@@ -632,7 +568,7 @@ app.post("/api/auth/firebase-sync", async (req, res) => {
       const parts = displayName.trim().split(' ');
       const firstName = parts[0] || 'Teacher';
       const lastName = parts.slice(1).join(' ') || 'Educator';
-      const isAdmin = cleanEmail === 'abdallahbourrich66@gmail.com' || cleanEmail.includes('admin');
+      const isAdmin = false;
 
       existingUser = {
         id: uid || `user-${Date.now()}`,
@@ -651,7 +587,7 @@ app.post("/api/auth/firebase-sync", async (req, res) => {
       await persistUser(existingUser);
     }
 
-    return res.json({ success: true, user: existingUser });
+    return res.json({ success: true, user: { ...existingUser, password: undefined } });
   } catch (error: any) {
     console.error('Error in /api/auth/firebase-sync:', error);
     return res.status(500).json({ error: 'Failed to sync user profile' });
@@ -818,7 +754,7 @@ app.get("/api/admin/stats", (req, res) => {
 
 // Users Management
 app.get("/api/admin/users", (req, res) => {
-  res.json({ users: Array.from(dbUsers.values()) });
+  res.json({ users: Array.from(dbUsers.values()).map(({ password, ...user }) => user) });
 });
 
 async function callLicenseSeatAPI(
@@ -827,7 +763,8 @@ async function callLicenseSeatAPI(
   planId: string = 'pro',
   extraData?: { phone?: string; wilaya?: string; schoolName?: string; role?: string }
 ): Promise<{ key: string; expiresAt?: string; seatLimit?: number }> {
-  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim() || 'ls_sec_live_teacher_mate_2026';
+  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim();
+  if (!secret) throw new Error('LICENSESEAT_SECRET_KEY is not configured.');
   const productSlug = process.env.LICENSESEAT_PRODUCT_SLUG?.trim() || 'teacher-mate';
   const configuredPlanKey = process.env.LICENSESEAT_PLAN_KEY?.trim();
   
@@ -932,7 +869,8 @@ async function callLicenseSeatAPI(
 
 async function revokeLicenseInLicenseSeat(licenseKey: string, reason: string = 'User account deleted by admin'): Promise<{ success: boolean; error?: string }> {
   if (!licenseKey || !licenseKey.trim()) return { success: true };
-  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim() || 'ls_sec_live_teacher_mate_2026';
+  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim();
+  if (!secret) throw new Error('LICENSESEAT_SECRET_KEY is not configured.');
   const productSlug = process.env.LICENSESEAT_PRODUCT_SLUG?.trim() || 'teacher-mate';
 
   console.log(`[LicenseSeat] Revoking remote license key "${licenseKey}" for product "${productSlug}" (Reason: ${reason})`);
@@ -1047,6 +985,9 @@ app.post("/api/admin/users", async (req, res) => {
   if (!email || !fullName) {
     return res.status(400).json({ error: "البريد الإلكتروني والاسم الكامل مطلوبة" });
   }
+  if (typeof password !== "string" || password.length < 12) {
+    return res.status(400).json({ error: "A password of at least 12 characters is required." });
+  }
 
   const cleanEmail = email.trim().toLowerCase();
   const existing = dbUsers.get(cleanEmail);
@@ -1078,7 +1019,6 @@ app.post("/api/admin/users", async (req, res) => {
       fullName,
       licenseKey: newKey,
       planName: plan === 'personal-lifetime' ? 'Personal Lifetime License' : 'Personal Yearly License',
-      password: password || 'teacher123',
       schoolName: schoolName || '',
       wilaya: wilaya || '',
       expiresAt: lsResult.expiresAt
@@ -1091,8 +1031,8 @@ app.post("/api/admin/users", async (req, res) => {
     firstName: fullName.split(' ')[0] || fullName,
     lastName: fullName.split(' ').slice(1).join(' ') || '',
     email: cleanEmail,
-    password: password || 'teacher123',
-    role: role || 'user',
+    password: hashPassword(password),
+    role: 'user',
     phone: phone || '',
     wilaya: wilaya || '16 - الجزائر',
     schoolName: schoolName || '',
@@ -1132,7 +1072,6 @@ app.post("/api/admin/users", async (req, res) => {
     eventType: 'admin_user_added',
     fullName: newUser.fullName,
     email: newUser.email,
-    password: password || 'teacher123',
     phoneNumber: phone || '',
     wilaya: newUser.wilaya,
     schoolName: newUser.schoolName,
@@ -1146,7 +1085,7 @@ app.post("/api/admin/users", async (req, res) => {
 
   res.json({
     success: true,
-    user: newUser,
+    user: { ...newUser, password: undefined },
     emailSent: emailDelivery.success,
     emailRecipient: cleanEmail,
     emailError: emailDelivery.error,
@@ -1220,7 +1159,7 @@ app.put("/api/admin/users/:email", async (req, res) => {
   if (licensePlan) user.licensePlan = licensePlan;
 
   await persistUser(user);
-  res.json({ success: true, user });
+  res.json({ success: true, user: { ...user, password: undefined } });
 });
 
 async function internalDeleteUser(cleanEmail: string) {
@@ -1301,7 +1240,7 @@ app.post("/api/admin/users/:email/renew-license", async (req, res) => {
   await persistUser(user);
 
   // NOTE: Key re-generation for an account does NOT create a sale/transaction record in dbLicenses
-  res.json({ success: true, user, newKey });
+  res.json({ success: true, user: { ...user, password: undefined }, newKey });
 });
 
 app.post("/api/admin/users/:email/toggle-flag", async (req, res) => {
@@ -1319,7 +1258,7 @@ app.post("/api/admin/users/:email/toggle-flag", async (req, res) => {
   }
   await persistUser(user);
 
-  res.json({ success: true, user });
+  res.json({ success: true, user: { ...user, password: undefined } });
 });
 
 app.post("/api/admin/users/:email/toggle-block", async (req, res) => {
@@ -1338,7 +1277,7 @@ app.post("/api/admin/users/:email/toggle-block", async (req, res) => {
   user.isBlocked = !user.isBlocked;
   await persistUser(user);
 
-  res.json({ success: true, user });
+  res.json({ success: true, user: { ...user, password: undefined } });
 });
 
 // Inquiries Endpoints
@@ -1960,164 +1899,71 @@ app.delete("/api/admin/blog/:id", async (req, res) => {
   res.json({ success: true });
 });
 
-// AI Teaching Card Endpoint (Gemini 3.6 Flash)
-app.post("/api/gemini/lesson-card", async (req, res) => {
-  try {
-    const { grade, subject, unit, topic, durationMinutes = 45 } = req.body;
+// Legacy hard-coded Gemini lesson-card and worksheet endpoints removed. Use /api/ai/generate.
 
-    if (!grade || !subject || !topic) {
-      return res.status(400).json({ error: "الرجاء تحديد المستوى والمادة وموضوع الدرس" });
+// Unified desktop AI proxy. License records are loaded from the PostgreSQL-backed website database.
+app.post("/api/ai/generate", async (req, res) => {
+  try {
+    const serialKey = typeof req.body?.serialKey === "string" ? req.body.serialKey.trim() : "";
+    const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+    if (!serialKey || !prompt) return res.status(400).json({ error: "serialKey and prompt are required." });
+    if (serialKey.length > 160 || prompt.length > AI_MAX_PROMPT_CHARS) return res.status(413).json({ error: "Request exceeds allowed size." });
+
+    const pool = createPool();
+    const licenseResult = await pool.query(
+      "SELECT key, status, expires_at FROM licenses WHERE key = $1 LIMIT 1",
+      [serialKey]
+    );
+    const license = licenseResult.rows[0];
+    if (!license || String(license.status || "").toLowerCase() !== "active") {
+      return res.status(403).json({ error: "License is invalid or inactive." });
     }
+    if (license.expires_at) {
+      const expiryText = String(license.expires_at);
+      const expiry = new Date(/^\d{4}-\d{2}-\d{2}$/.test(expiryText) ? `${expiryText}T23:59:59.999Z` : expiryText);
+      if (Number.isNaN(expiry.getTime()) || expiry.getTime() < Date.now()) {
+        return res.status(403).json({ error: "License has expired or has an invalid expiry date." });
+      }
+    }
+    await pool.query(`CREATE TABLE IF NOT EXISTS teacher_mate_ai_usage (
+      license_key TEXT NOT NULL,
+      usage_date DATE NOT NULL DEFAULT CURRENT_DATE,
+      request_count INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (license_key, usage_date)
+    )`);
+    const usage = await pool.query(
+      `INSERT INTO teacher_mate_ai_usage (license_key, usage_date, request_count)
+       VALUES ($1, CURRENT_DATE, 1)
+       ON CONFLICT (license_key, usage_date)
+       DO UPDATE SET request_count = teacher_mate_ai_usage.request_count + 1
+       WHERE teacher_mate_ai_usage.request_count < $2
+       RETURNING request_count`,
+      [serialKey, AI_DAILY_LIMIT]
+    );
+    if (usage.rowCount === 0) return res.status(429).json({ error: "Daily AI request limit reached." });
 
     const ai = getGeminiClient();
-
-    const prompt = `أنت خبير بيداغوجي ومفتش تربوي في وزارة التربية الوطنية الجزائرية مختص في مرحلة التعليم الابتدائي (الجيل الثاني).
-قم بإعداد بطاقة بيداغوجية / مذكرة تربوية نموذجية رسمية للدرس التالي:
-- المستوى الدراسي: السنة ${grade} ابتدائي
-- المادة: ${subject}
-- المقطع التعلمي: ${unit || 'المقطع التعلمي المحدد'}
-- عنوان الدرس: ${topic}
-- مدة الحصة: ${durationMinutes} دقيقة
-
-أعد الإجابة بفرمتة JSON واضحة جداً تحوي المكونات التالية باللغة العربية:
-{
-  "titleAr": "عنوان المذكرة التربوية",
-  "grade": "${grade}",
-  "subject": "${subject}",
-  "unit": "${unit || 'الوحدة الأولى'}",
-  "durationMinutes": ${durationMinutes},
-  "objectives": ["الهدف التعلمي 1", "الهدف التعلمي 2", "الهدف التعلمي 3"],
-  "didacticMeans": ["الكتاب المدرسي", "السبورة", "صور وسندات توضيحية"],
-  "crossCurricularCompetencies": ["الكفاءة العرضية في التعبير والتواصل", "الكفاءة في استثمار المعلومات"],
-  "stages": [
-    {
-      "titleAr": "مرحلة الانطلاق (الوضعية المشكلة الأم / التقويم التشخيصي)",
-      "stageType": "launch",
-      "teacherActivities": "عرض سند بصري وطرح أسئلة توجيهية لإثارة الفضول واكتشاف موضوع الدرس.",
-      "studentActivities": "يميز التلاميذ المشكلة، يستمعون، ويجيبون عن الأسئلة الأولية.",
-      "timingMinutes": 10,
-      "evaluationStrategy": "ملاحظة التشخيص واسترجاع المكتسبات القبلية"
-    },
-    {
-      "titleAr": "مرحلة بناء التعلمات (الوضعية الجزئية والملاحظة)",
-      "stageType": "construction",
-      "teacherActivities": "شرح العناوين الرئيسية، توجيه الأنشطة الفردية والجماعية، واستخلاص القاعدة البيداغوجية.",
-      "studentActivities": "المشاركة في صياغة القاعدة، تدوين الملاحظات، وإنجاز التطبيق الشفهي.",
-      "timingMinutes": 25,
-      "evaluationStrategy": "تقويم تكويني ومراقبة مدى استيعاب المفاهيم"
-    },
-    {
-      "titleAr": "مرحلة إعادة الاستثمار (التقويم التحصيلي والتدريب)",
-      "stageType": "reinvestment",
-      "teacherActivities": "تقديم تمرين فردي على كراس المحاولات لترسيخ التعلمات.",
-      "studentActivities": "حل التمرين فردياً والتصحيح الجماعي ثم الفردي على الكراس.",
-      "timingMinutes": 10,
-      "evaluationStrategy": "تقويم تحصيلي مدى تحقق الأهداف التعلمية"
-    }
-  ]
-}
-قم بإرجاع نص JSON فقط بدون وسوم markdown أو كلام إضافي.`;
-
-    const response = await ai.models.generateContent({
-      model: "gemini-3.6-flash",
+    const generated = await ai.models.generateContent({
+      model: process.env.GEMINI_MODEL || "gemini-2.5-flash",
       contents: prompt,
-      config: {
-        responseMimeType: "application/json"
-      }
+      config: { maxOutputTokens: 4096 }
     });
-
-    const jsonText = response.text || "{}";
-    const data = JSON.parse(jsonText);
-    res.json({ success: true, data });
-  } catch (err: any) {
-    console.error("Gemini Lesson Card Error:", err);
-    res.status(500).json({
-      error: "حدث خطأ أثناء توليد المذكرة بواسطة الذكاء الاصطناعي.",
-      details: err.message
-    });
+    const text = generated.text || "";
+    if (!text) return res.status(502).json({ error: "The AI provider returned an empty response." });
+    return res.json({ success: true, text, usage: { dailyLimit: AI_DAILY_LIMIT, requestsToday: Number(usage.rows[0].request_count) } });
+  } catch (error) {
+    console.error("[AI Proxy] Generation failed:", safeError(error));
+    return res.status(500).json({ error: "AI generation is temporarily unavailable." });
   }
 });
-
-// AI Worksheet & Exam Creator Endpoint
-app.post("/api/gemini/worksheet", async (req, res) => {
-  try {
-    const { grade, subject, term, topic } = req.body;
-    const ai = getGeminiClient();
-
-    const prompt = `أنت مصمم تقييمات واختبارات لمدارس التعليم الابتدائي الجزائرية وفق منهاج الجيل الثاني.
-صمم ورقة تقويم أو نموذج اختبار للمستوى التالي:
-- السنة: ${grade} ابتدائي
-- المادة: ${subject}
-- الفصل الدراسي: الفصل ${term || 1}
-- موضوع أو مجال الاختبار: ${topic || 'تقويم الشامل للمقطع'}
-
-أرجع الإجابة ككائن JSON يحتوي على:
-{
-  "titleAr": "عنوان الاختبار أو ورقة العمل",
-  "grade": "${grade}",
-  "subject": "${subject}",
-  "term": ${term || 1},
-  "durationMinutes": 45,
-  "exercises": [
-    {
-      "number": 1,
-      "title": "التمرين الأول (04 نقاط)",
-      "points": 4,
-      "instruction": "ضع الكلمة المناسبة في الفراغ أو صنف الكلمات التالية",
-      "questions": ["السؤال الأول يتعلق بالمفهوم الأول", "السؤال الثاني إكمال الجملة"]
-    },
-    {
-      "number": 2,
-      "title": "التمرين الثاني (04 نقاط)",
-      "points": 4,
-      "instruction": "علل أو أجب بـ (صح) أو (خطأ) مع تصحيح الخطأ إن وجد",
-      "questions": ["العبارة الأولى للتأكد من المفهوم", "العبارة الثانية"]
-    }
-  ],
-  "integrationSituation": {
-    "context": "الوضعية الإدماجية المركبة (08 نقاط): سياق واقعي يرتبط بالحياة اليومية للتلميذ.",
-    "instructions": [
-      "المطلوب الأول: اكتب فقرة من 4 إلى 6 أسطر توضح فيها...",
-      "المطلوب الثاني: استعمل مكتسباتك القبلية في المادة"
-    ],
-    "rubricGrid": [
-      { "criteria": "الوجاهة والتلاءم مع المنتج المطلوب", "points": 2 },
-      { "criteria": "الاستعمال السليم لأدوات المادة واللغة", "points": 3 },
-      { "criteria": "الانسجام والتنسيق المنطقي", "points": 2 },
-      { "criteria": "الإتقان ونظافة الورقة والإبداع", "points": 1 }
-    ]
-  },
-  "totalPoints": 10
-}
-أرجع JSON بأسلوب دقيق فقط.`;
-
-    const response = await ai.models.generateContent({
-      model: "gemini-3.6-flash",
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json"
-      }
-    });
-
-    const data = JSON.parse(response.text || "{}");
-    res.json({ success: true, data });
-  } catch (err: any) {
-    console.error("Gemini Worksheet Error:", err);
-    res.status(500).json({
-      error: "تعذر إنشاء التقييم حالياً",
-      details: err.message
-    });
-  }
-});
-
-
 
 function getLicenseSeatPlanKey(planId: string): string {
   return process.env.LICENSESEAT_PLAN_KEY?.trim() || 'personal-lifetime';
 }
 
 async function createLicenseSeatLicense(order: PaymentOrder, checkoutId: string) {
-  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim() || 'ls_sec_live_teacher_mate_2026';
+  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim();
+  if (!secret) throw new Error('LICENSESEAT_SECRET_KEY is not configured.');
   const productSlug = process.env.LICENSESEAT_PRODUCT_SLUG?.trim() || 'teacher-mate';
   const configuredPlanKey = process.env.LICENSESEAT_PLAN_KEY?.trim();
 
@@ -2674,7 +2520,8 @@ app.post("/api/license/verify", async (req, res) => {
   const cleanEmail = typeof userEmail === 'string' ? userEmail.trim().toLowerCase() : '';
 
   // 1. Query LicenseSeat API first if configured
-  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim() || 'ls_sec_live_teacher_mate_2026';
+  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim();
+  if (!secret) throw new Error('LICENSESEAT_SECRET_KEY is not configured.');
   const productSlug = process.env.LICENSESEAT_PRODUCT_SLUG?.trim() || 'teacher-mate';
   if (secret && productSlug) {
     try {
@@ -2751,7 +2598,14 @@ async function startServer() {
   }
 
   try {
-    await initSolidDatabase(initialUser, seedLicensesList[0]);
+    await initSolidDatabase();
+    // Migrate legacy plaintext passwords to salted scrypt hashes on startup.
+    for (const user of new Set(dbUsers.values())) {
+      if (user?.password && !String(user.password).startsWith("scrypt$")) {
+        user.password = hashPassword(String(user.password));
+        await persistUser(user);
+      }
+    }
     console.log('[SolidDB] Solid PostgreSQL database successfully loaded and synchronized.');
   } catch (error) {
     console.warn('Could not initialize solid database on startup:', error);
