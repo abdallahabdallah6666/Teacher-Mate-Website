@@ -1919,7 +1919,8 @@ app.post("/api/ai/generate", async (req, res) => {
       return res.status(403).json({ error: "License is invalid or inactive." });
     }
     if (license.expires_at) {
-      const expiry = new Date(license.expires_at);
+      const expiryText = String(license.expires_at);
+      const expiry = new Date(/^\\d{4}-\\d{2}-\\d{2}$/.test(expiryText) ? `${expiryText}T23:59:59.999Z` : expiryText);
       if (Number.isNaN(expiry.getTime()) || expiry.getTime() < Date.now()) {
         return res.status(403).json({ error: "License has expired or has an invalid expiry date." });
       }
