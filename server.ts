@@ -186,46 +186,6 @@ app.post('/api/auth/reset-password', async (req, res) => {
   }
 });
 
-// Master admin seed account
-const initialUser = {
-  id: 'user-abdallah-66',
-  firstName: 'Abdallah',
-  lastName: 'Bourrich',
-  fullName: 'Abdallah Bourrich',
-  email: 'abdallahbourrich66@gmail.com',
-  password: 'abdallah66',
-  role: 'admin',
-  wilaya: '16 - الجزائر',
-  schoolName: 'الإدارة المركزية - نظام رفيق أستاذ الإنجليزية',
-  primaryGrade: '4AP',
-  licenseKey: 'TC-ALG-ADMIN-MASTER-001',
-  licenseStatus: 'active',
-  licensePlan: 'pro',
-  createdAt: '2026-01-10T10:00:00.000Z',
-  expiresAt: '2027-01-10',
-  amountPaidDZD: 3000,
-  paidVia: 'Chargily Pay v2 (Edahabia/CIB)',
-  maxDevices: 1,
-  invoiceNumber: 'INV-2026-ABD101'
-};
-
-const seedLicensesList = [
-  {
-    id: 'lic-abdallah-101',
-    key: 'TC-ALG-ADMIN-MASTER-001',
-    userEmail: 'abdallahbourrich66@gmail.com',
-    userName: 'Abdallah Bourrich',
-    plan: 'pro',
-    status: 'active',
-    issuedAt: '2026-01-10',
-    expiresAt: '2027-01-10',
-    paidVia: 'Chargily Pay v2 (Edahabia/CIB)',
-    amountDZD: 3000,
-    maxDevices: 1,
-    invoiceNumber: 'INV-2026-ABD101'
-  }
-];
-
 // Note: Solid Database will be booted asynchronously in startServer()
 
 // Promo Code Endpoints
@@ -513,7 +473,7 @@ app.post("/api/auth/register", async (req, res) => {
     id: `user-${Date.now()}`,
     fullName: fullName.trim(),
     email: cleanEmail,
-    password: password: hashPassword(password),
+    password: hashPassword(password),
     phoneNumber: phoneNumber || '',
     role: userRole,
     wilaya: wilaya || '16 - Algiers',
@@ -534,7 +494,6 @@ app.post("/api/auth/register", async (req, res) => {
     eventType: 'account_created',
     fullName: newUser.fullName,
     email: newUser.email,
-    password: password,
     phoneNumber: phoneNumber || '',
     wilaya: newUser.wilaya,
     schoolName: '',
@@ -546,7 +505,7 @@ app.post("/api/auth/register", async (req, res) => {
     timestamp: regNow.toISOString()
   }).catch(err => console.warn('[Admin Notification Error on Register]:', err));
 
-  res.json({ success: true, user: newUser, token: "demo-jwt-token" });
+  res.json({ success: true, user: { ...newUser, password: undefined } });
 });
 
 app.post("/api/auth/login", async (req, res) => {
@@ -1933,208 +1892,7 @@ app.delete("/api/admin/blog/:id", async (req, res) => {
   res.json({ success: true });
 });
 
-// AI Teaching Card Endpoint (Gemini 3.6 Flash)
-app.post("/api/gemini/lesson-card", async (req, res) => {
-  try {
-    const { grade, subject, unit, topic, durationMinutes = 45 } = req.body;
-
-    if (!grade || !subject || !topic) {
-      return res.status(400).json({ error: "الرجاء تحديد المستوى والمادة وموضوع الدرس" });
-    }
-
-    const ai = getGeminiClient();
-
-    const prompt = `أنت خبير بيداغوجي ومفتش تربوي في وزارة التربية الوطنية الجزائرية مختص في مرحلة التعليم الابتدائي (الجيل الثاني).
-قم بإعداد بطاقة بيداغوجية / مذكرة تربوية نموذجية رسمية للدرس التالي:
-- المستوى الدراسي: السنة ${grade} ابتدائي
-- المادة: ${subject}
-- المقطع التعلمي: ${unit || 'المقطع التعلمي المحدد'}
-- عنوان الدرس: ${topic}
-- مدة الحصة: ${durationMinutes} دقيقة
-
-أعد الإجابة بفرمتة JSON واضحة جداً تحوي المكونات التالية باللغة العربية:
-{
-  "titleAr": "عنوان المذكرة التربوية",
-  "grade": "${grade}",
-  "subject": "${subject}",
-  "unit": "${unit || 'الوحدة الأولى'}",
-  "durationMinutes": ${durationMinutes},
-  "objectives": ["الهدف التعلمي 1", "الهدف التعلمي 2", "الهدف التعلمي 3"],
-  "didacticMeans": ["الكتاب المدرسي", "السبورة", "صور وسندات توضيحية"],
-  "crossCurricularCompetencies": ["الكفاءة العرضية في التعبير والتواصل", "الكفاءة في استثمار المعلومات"],
-  "stages": [
-    {
-      "titleAr": "مرحلة الانطلاق (الوضعية المشكلة الأم / التقويم التشخيصي)",
-      "stageType": "launch",
-      "teacherActivities": "عرض سند بصري وطرح أسئلة توجيهية لإثارة الفضول واكتشاف موضوع الدرس.",
-      "studentActivities": "يميز التلاميذ المشكلة، يستمعون، ويجيبون عن الأسئلة الأولية.",
-      "timingMinutes": 10,
-      "evaluationStrategy": "ملاحظة التشخيص واسترجاع المكتسبات القبلية"
-    },
-    {
-      "titleAr": "مرحلة بناء التعلمات (الوضعية الجزئية والملاحظة)",
-      "stageType": "construction",
-      "teacherActivities": "شرح العناوين الرئيسية، توجيه الأنشطة الفردية والجماعية، واستخلاص القاعدة البيداغوجية.",
-      "studentActivities": "المشاركة في صياغة القاعدة، تدوين الملاحظات، وإنجاز التطبيق الشفهي.",
-      "timingMinutes": 25,
-      "evaluationStrategy": "تقويم تكويني ومراقبة مدى استيعاب المفاهيم"
-    },
-    {
-      "titleAr": "مرحلة إعادة الاستثمار (التقويم التحصيلي والتدريب)",
-      "stageType": "reinvestment",
-      "teacherActivities": "تقديم تمرين فردي على كراس المحاولات لترسيخ التعلمات.",
-      "studentActivities": "حل التمرين فردياً والتصحيح الجماعي ثم الفردي على الكراس.",
-      "timingMinutes": 10,
-      "evaluationStrategy": "تقويم تحصيلي مدى تحقق الأهداف التعلمية"
-    }
-  ]
-}
-قم بإرجاع نص JSON فقط بدون وسوم markdown أو كلام إضافي.`;
-
-    const response = await ai.models.generateContent({
-      model: "gemini-3.6-flash",
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json"
-      }
-    });
-
-    const jsonText = response.text || "{}";
-    const data = JSON.parse(jsonText);
-    res.json({ success: true, data });
-  } catch (err: any) {
-    console.error("Gemini Lesson Card Error:", err);
-    res.status(500).json({
-      error: "حدث خطأ أثناء توليد المذكرة بواسطة الذكاء الاصطناعي.",
-      details: err.message
-    });
-  }
-});
-
-// AI Worksheet & Exam Creator Endpoint
-app.post("/api/gemini/worksheet", async (req, res) => {
-  try {
-    const { grade, subject, term, topic } = req.body;
-    const ai = getGeminiClient();
-
-    const prompt = `أنت مصمم تقييمات واختبارات لمدارس التعليم الابتدائي الجزائرية وفق منهاج الجيل الثاني.
-صمم ورقة تقويم أو نموذج اختبار للمستوى التالي:
-- السنة: ${grade} ابتدائي
-- المادة: ${subject}
-- الفصل الدراسي: الفصل ${term || 1}
-- موضوع أو مجال الاختبار: ${topic || 'تقويم الشامل للمقطع'}
-
-أرجع الإجابة ككائن JSON يحتوي على:
-{
-  "titleAr": "عنوان الاختبار أو ورقة العمل",
-  "grade": "${grade}",
-  "subject": "${subject}",
-  "term": ${term || 1},
-  "durationMinutes": 45,
-  "exercises": [
-    {
-      "number": 1,
-      "title": "التمرين الأول (04 نقاط)",
-      "points": 4,
-      "instruction": "ضع الكلمة المناسبة في الفراغ أو صنف الكلمات التالية",
-      "questions": ["السؤال الأول يتعلق بالمفهوم الأول", "السؤال الثاني إكمال الجملة"]
-    },
-    {
-      "number": 2,
-      "title": "التمرين الثاني (04 نقاط)",
-      "points": 4,
-      "instruction": "علل أو أجب بـ (صح) أو (خطأ) مع تصحيح الخطأ إن وجد",
-      "questions": ["العبارة الأولى للتأكد من المفهوم", "العبارة الثانية"]
-    }
-  ],
-  "integrationSituation": {
-    "context": "الوضعية الإدماجية المركبة (08 نقاط): سياق واقعي يرتبط بالحياة اليومية للتلميذ.",
-    "instructions": [
-      "المطلوب الأول: اكتب فقرة من 4 إلى 6 أسطر توضح فيها...",
-      "المطلوب الثاني: استعمل مكتسباتك القبلية في المادة"
-    ],
-    "rubricGrid": [
-      { "criteria": "الوجاهة والتلاءم مع المنتج المطلوب", "points": 2 },
-      { "criteria": "الاستعمال السليم لأدوات المادة واللغة", "points": 3 },
-      { "criteria": "الانسجام والتنسيق المنطقي", "points": 2 },
-      { "criteria": "الإتقان ونظافة الورقة والإبداع", "points": 1 }
-    ]
-  },
-  "totalPoints": 10
-}
-أرجع JSON بأسلوب دقيق فقط.`;
-
-    const response = await ai.models.generateContent({
-      model: "gemini-3.6-flash",
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json"
-      }
-    });
-
-    const data = JSON.parse(response.text || "{}");
-    res.json({ success: true, data });
-  } catch (err: any) {
-    console.error("Gemini Worksheet Error:", err);
-    res.status(500).json({
-      error: "تعذر إنشاء التقييم حالياً",
-      details: err.message
-    });
-  }
-});
-
-
-
-// Unified desktop AI proxy. The serial key is checked against the website's PostgreSQL-backed license cache.
-app.post("/api/ai/generate", async (req, res) => {
-  try {
-    const licenseKey = typeof req.body?.serialKey === "string" ? req.body.serialKey.trim() : "";
-    const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
-    if (!licenseKey || !prompt) return res.status(400).json({ error: "serialKey and prompt are required." });
-    if (licenseKey.length > 160 || prompt.length > AI_MAX_PROMPT_CHARS) return res.status(413).json({ error: "Request exceeds allowed size." });
-
-    const license = dbLicenses.get(licenseKey);
-    if (!license || String(license.status || "").toLowerCase() !== "active") {
-      return res.status(403).json({ error: "License is invalid or inactive." });
-    }
-    if (license.expiresAt) {
-      const expiry = new Date(license.expiresAt);
-      if (!Number.isNaN(expiry.getTime()) && expiry.getTime() < Date.now()) {
-        return res.status(403).json({ error: "License has expired." });
-      }
-    }
-
-    const pool = createPool();
-    await pool.query(`CREATE TABLE IF NOT EXISTS teacher_mate_ai_usage (
-      license_key TEXT NOT NULL,
-      usage_date DATE NOT NULL DEFAULT CURRENT_DATE,
-      request_count INTEGER NOT NULL DEFAULT 0,
-      PRIMARY KEY (license_key, usage_date)
-    )`);
-    const usage = await pool.query(
-      `INSERT INTO teacher_mate_ai_usage (license_key, usage_date, request_count)
-       VALUES ($1, CURRENT_DATE, 1)
-       ON CONFLICT (license_key, usage_date)
-       DO UPDATE SET request_count = teacher_mate_ai_usage.request_count + 1
-       WHERE teacher_mate_ai_usage.request_count < $2
-       RETURNING request_count`,
-      [licenseKey, AI_DAILY_LIMIT]
-    );
-    if (usage.rowCount === 0) return res.status(429).json({ error: "Daily AI request limit reached." });
-
-    const ai = getGeminiClient();
-    const response = await ai.models.generateContent({
-      model: process.env.GEMINI_MODEL || "gemini-2.5-flash",
-      contents: prompt
-    });
-    const generatedText = response.text || "";
-    if (!generatedText) return res.status(502).json({ error: "The AI provider returned an empty response." });
-    return res.json({ success: true, text: generatedText, usage: { dailyLimit: AI_DAILY_LIMIT, requestsToday: Number(usage.rows[0].request_count) } });
-  } catch (error) {
-    console.error("[AI Proxy] Generation failed:", safeError(error));
-    return res.status(500).json({ error: "AI generation is temporarily unavailable." });
-  }
-});
+// Legacy hard-coded Gemini lesson-card and worksheet endpoints removed. Use /api/ai/generate.
 
 function getLicenseSeatPlanKey(planId: string): string {
   return process.env.LICENSESEAT_PLAN_KEY?.trim() || 'personal-lifetime';
