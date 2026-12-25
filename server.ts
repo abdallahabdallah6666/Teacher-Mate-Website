@@ -1085,7 +1085,7 @@ app.post("/api/admin/users", async (req, res) => {
 
   res.json({
     success: true,
-    user: newUser,
+    user: { ...newUser, password: undefined },
     emailSent: emailDelivery.success,
     emailRecipient: cleanEmail,
     emailError: emailDelivery.error,
@@ -1159,7 +1159,7 @@ app.put("/api/admin/users/:email", async (req, res) => {
   if (licensePlan) user.licensePlan = licensePlan;
 
   await persistUser(user);
-  res.json({ success: true, user });
+  res.json({ success: true, user: { ...user, password: undefined } });
 });
 
 async function internalDeleteUser(cleanEmail: string) {
@@ -1240,7 +1240,7 @@ app.post("/api/admin/users/:email/renew-license", async (req, res) => {
   await persistUser(user);
 
   // NOTE: Key re-generation for an account does NOT create a sale/transaction record in dbLicenses
-  res.json({ success: true, user, newKey });
+  res.json({ success: true, user: { ...user, password: undefined }, newKey });
 });
 
 app.post("/api/admin/users/:email/toggle-flag", async (req, res) => {
@@ -1258,7 +1258,7 @@ app.post("/api/admin/users/:email/toggle-flag", async (req, res) => {
   }
   await persistUser(user);
 
-  res.json({ success: true, user });
+  res.json({ success: true, user: { ...user, password: undefined } });
 });
 
 app.post("/api/admin/users/:email/toggle-block", async (req, res) => {
@@ -1277,7 +1277,7 @@ app.post("/api/admin/users/:email/toggle-block", async (req, res) => {
   user.isBlocked = !user.isBlocked;
   await persistUser(user);
 
-  res.json({ success: true, user });
+  res.json({ success: true, user: { ...user, password: undefined } });
 });
 
 // Inquiries Endpoints
