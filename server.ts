@@ -587,7 +587,7 @@ app.post("/api/auth/firebase-sync", async (req, res) => {
       await persistUser(existingUser);
     }
 
-    return res.json({ success: true, user: existingUser });
+    return res.json({ success: true, user: { ...existingUser, password: undefined } });
   } catch (error: any) {
     console.error('Error in /api/auth/firebase-sync:', error);
     return res.status(500).json({ error: 'Failed to sync user profile' });
