@@ -985,6 +985,9 @@ app.post("/api/admin/users", async (req, res) => {
   if (!email || !fullName) {
     return res.status(400).json({ error: "البريد الإلكتروني والاسم الكامل مطلوبة" });
   }
+  if (typeof password !== "string" || password.length < 12) {
+    return res.status(400).json({ error: "A password of at least 12 characters is required." });
+  }
 
   const cleanEmail = email.trim().toLowerCase();
   const existing = dbUsers.get(cleanEmail);
@@ -1016,7 +1019,6 @@ app.post("/api/admin/users", async (req, res) => {
       fullName,
       licenseKey: newKey,
       planName: plan === 'personal-lifetime' ? 'Personal Lifetime License' : 'Personal Yearly License',
-      password: password || 'teacher123',
       schoolName: schoolName || '',
       wilaya: wilaya || '',
       expiresAt: lsResult.expiresAt
@@ -1029,8 +1031,8 @@ app.post("/api/admin/users", async (req, res) => {
     firstName: fullName.split(' ')[0] || fullName,
     lastName: fullName.split(' ').slice(1).join(' ') || '',
     email: cleanEmail,
-    password: password || 'teacher123',
-    role: role || 'user',
+    password: hashPassword(password),
+    role: 'user',
     phone: phone || '',
     wilaya: wilaya || '16 - الجزائر',
     schoolName: schoolName || '',
@@ -1070,7 +1072,6 @@ app.post("/api/admin/users", async (req, res) => {
     eventType: 'admin_user_added',
     fullName: newUser.fullName,
     email: newUser.email,
-    password: password || 'teacher123',
     phoneNumber: phone || '',
     wilaya: newUser.wilaya,
     schoolName: newUser.schoolName,
