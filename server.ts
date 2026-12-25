@@ -1904,7 +1904,7 @@ app.delete("/api/admin/blog/:id", async (req, res) => {
 // Unified desktop AI proxy. License records are loaded from the PostgreSQL-backed website database.
 app.post("/api/ai/generate", async (req, res) => {
   try {
-    const serialKey = typeof req.body?.serialKey === "string" ? req.body.serialKey.trim().toUpperCase() : "";
+    const serialKey = typeof req.body?.serialKey === "string" ? req.body.serialKey.trim() : "";
     const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
     if (!serialKey || !prompt) return res.status(400).json({ error: "serialKey and prompt are required." });
     if (serialKey.length > 160 || prompt.length > AI_MAX_PROMPT_CHARS) return res.status(413).json({ error: "Request exceeds allowed size." });
