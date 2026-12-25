@@ -459,8 +459,8 @@ app.post("/api/auth/register", async (req, res) => {
     return res.status(400).json({ error: "Email and Full Name are required" });
   }
 
-  if (!password || password.length < 6) {
-    return res.status(400).json({ error: "Password must be at least 6 characters" });
+  if (!password || password.length < 12) {
+    return res.status(400).json({ error: "Password must be at least 12 characters" });
   }
 
   const cleanEmail = email.trim().toLowerCase();
@@ -1900,6 +1900,57 @@ app.delete("/api/admin/blog/:id", async (req, res) => {
 });
 
 // Legacy hard-coded Gemini lesson-card and worksheet endpoints removed. Use /api/ai/generate.
+
+// Unified desktop AI proxy. License records are loaded from the PostgreSQL-backed website database.
+app.post("/api/ai/generate", async (req, res) => {
+  try {
+    const serialKey = typeof req.body?.serialKey === "string" ? req.body.serialKey.trim() : "";
+    const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+    if (!serialKey || !prompt) return res.status(400).json({ error: "serialKey and prompt are required." });
+    if (serialKey.length > 160 || prompt.length > AI_MAX_PROMPT_CHARS) return res.status(413).json({ error: "Request exceeds allowed size." });
+
+    const license = dbLicenses.get(serialKey);
+    if (!license || String(license.status || "").toLowerCase() !== "active") {
+      return res.status(403).json({ error: "License is invalid or inactive." });
+    }
+    if (license.expiresAt) {
+      const expiry = new Date(license.expiresAt);
+      if (Number.isNaN(expiry.getTime()) || expiry.getTime() < Date.now()) {
+        return res.status(403).json({ error: "License has expired or has an invalid expiry date." });
+      }
+    }
+
+    const pool = createPool();
+    await pool.query(`CREATE TABLE IF NOT EXISTS teacher_mate_ai_usage (
+      license_key TEXT NOT NULL,
+      usage_date DATE NOT NULL DEFAULT CURRENT_DATE,
+      request_count INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (license_key, usage_date)
+    )`);
+    const usage = await pool.query(
+      `INSERT INTO teacher_mate_ai_usage (license_key, usage_date, request_count)
+       VALUES ($1, CURRENT_DATE, 1)
+       ON CONFLICT (license_key, usage_date)
+       DO UPDATE SET request_count = teacher_mate_ai_usage.request_count + 1
+       WHERE teacher_mate_ai_usage.request_count < $2
+       RETURNING request_count`,
+      [serialKey, AI_DAILY_LIMIT]
+    );
+    if (usage.rowCount === 0) return res.status(429).json({ error: "Daily AI request limit reached." });
+
+    const ai = getGeminiClient();
+    const generated = await ai.models.generateContent({
+      model: process.env.GEMINI_MODEL || "gemini-2.5-flash",
+      contents: prompt
+    });
+    const text = generated.text || "";
+    if (!text) return res.status(502).json({ error: "The AI provider returned an empty response." });
+    return res.json({ success: true, text, usage: { dailyLimit: AI_DAILY_LIMIT, requestsToday: Number(usage.rows[0].request_count) } });
+  } catch (error) {
+    console.error("[AI Proxy] Generation failed:", safeError(error));
+    return res.status(500).json({ error: "AI generation is temporarily unavailable." });
+  }
+});
 
 function getLicenseSeatPlanKey(planId: string): string {
   return process.env.LICENSESEAT_PLAN_KEY?.trim() || 'personal-lifetime';
