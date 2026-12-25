@@ -1909,18 +1909,21 @@ app.post("/api/ai/generate", async (req, res) => {
     if (!serialKey || !prompt) return res.status(400).json({ error: "serialKey and prompt are required." });
     if (serialKey.length > 160 || prompt.length > AI_MAX_PROMPT_CHARS) return res.status(413).json({ error: "Request exceeds allowed size." });
 
-    const license = dbLicenses.get(serialKey);
+    const pool = createPool();
+    const licenseResult = await pool.query(
+      "SELECT key, status, expires_at FROM licenses WHERE key = $1 LIMIT 1",
+      [serialKey]
+    );
+    const license = licenseResult.rows[0];
     if (!license || String(license.status || "").toLowerCase() !== "active") {
       return res.status(403).json({ error: "License is invalid or inactive." });
     }
-    if (license.expiresAt) {
-      const expiry = new Date(license.expiresAt);
+    if (license.expires_at) {
+      const expiry = new Date(license.expires_at);
       if (Number.isNaN(expiry.getTime()) || expiry.getTime() < Date.now()) {
         return res.status(403).json({ error: "License has expired or has an invalid expiry date." });
       }
     }
-
-    const pool = createPool();
     await pool.query(`CREATE TABLE IF NOT EXISTS teacher_mate_ai_usage (
       license_key TEXT NOT NULL,
       usage_date DATE NOT NULL DEFAULT CURRENT_DATE,
