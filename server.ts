@@ -15,7 +15,7 @@ import {
   ADMIN_NOTIFICATION_RECIPIENT,
   escapeHtml
 } from "./src/smtp.ts";
-import { createHmac, randomBytes, randomUUID, randomInt, timingSafeEqual, scryptSync } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, randomInt, timingSafeEqual, scryptSync } from "node:crypto";
 import { createPool } from "./src/db/index.ts";
 import {
   createPaymentStore,
@@ -53,14 +53,25 @@ dotenv.config();
 
 const app = express();
 app.set("trust proxy", 1);
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || "").trim().toLowerCase();
+const ADMIN_PASSWORD = (process.env.ADMIN_PASSWORD || "").trim();
 const CONFIGURED_ADMIN_SECRET = (process.env.ADMIN_SESSION_SECRET || "").trim();
 const ADMIN_SESSION_SECRET = CONFIGURED_ADMIN_SECRET.length >= 32
   ? CONFIGURED_ADMIN_SECRET
   : randomBytes(32).toString("hex");
 if (CONFIGURED_ADMIN_SECRET.length < 32) {
   console.warn("[Auth] ADMIN_SESSION_SECRET is missing or shorter than 32 chars; using an ephemeral in-memory secret for this process. Configure ADMIN_SESSION_SECRET in Secrets for persistent admin sessions.");
+}
+if (!ADMIN_EMAIL || !ADMIN_PASSWORD) {
+  console.warn("[Auth] ADMIN_EMAIL or ADMIN_PASSWORD is not configured in environment variables; configure both in Secrets for env-managed admin login.");
+}
+
+function verifyEnvSecret(supplied: string, expected: string): boolean {
+  if (!supplied || !expected) return false;
+  const a = createHash("sha256").update(supplied, "utf8").digest();
+  const b = createHash("sha256").update(expected, "utf8").digest();
+  return timingSafeEqual(a, b);
 }
 const AI_DAILY_LIMIT = Math.max(1, Number(process.env.AI_DAILY_REQUEST_LIMIT || 30));
 const AI_MAX_PROMPT_CHARS = Math.min(20000, Math.max(1000, Number(process.env.AI_MAX_PROMPT_CHARS || 12000)));
@@ -460,7 +471,7 @@ app.post("/api/auth/register", async (req, res) => {
   }
 
   const cleanEmail = email.trim().toLowerCase();
-  if (dbUsers.has(cleanEmail)) {
+  if (dbUsers.has(cleanEmail) || (ADMIN_EMAIL && cleanEmail === ADMIN_EMAIL)) {
     return res.status(409).json({ error: "An account with this email already exists." });
   }
 
@@ -512,6 +523,41 @@ app.post("/api/auth/login", async (req, res) => {
   const { email, password } = req.body || {};
   if (typeof email !== "string" || typeof password !== "string") return res.status(400).json({ error: "Invalid credentials." });
   const cleanEmail = email.trim().toLowerCase();
+
+  // Env-configured admin credentials always take precedence when both ADMIN_EMAIL and ADMIN_PASSWORD are set.
+  if (ADMIN_EMAIL && ADMIN_PASSWORD && cleanEmail === ADMIN_EMAIL) {
+    if (!verifyEnvSecret(password, ADMIN_PASSWORD)) {
+      return res.status(401).json({ error: "Invalid email or password." });
+    }
+    let adminUser = dbUsers.get(cleanEmail);
+    if (!adminUser) {
+      adminUser = {
+        id: "user-admin-env",
+        firstName: "Admin",
+        lastName: "",
+        fullName: "Administrator",
+        email: cleanEmail,
+        password: hashPassword(ADMIN_PASSWORD),
+        role: "admin",
+        wilaya: "16 - الجزائر",
+        schoolName: "Teacher Mate DZ",
+        primaryGrade: "4AP",
+        licenseStatus: "active",
+        licensePlan: "pro",
+        createdAt: new Date().toISOString()
+      };
+      await persistUser(adminUser);
+    } else if (adminUser.role !== "admin" || !verifyPassword(ADMIN_PASSWORD, String(adminUser.password || ""))) {
+      adminUser.role = "admin";
+      adminUser.isBlocked = false;
+      adminUser.password = hashPassword(ADMIN_PASSWORD);
+      await persistUser(adminUser);
+    }
+    const token = signAdminSession(cleanEmail);
+    res.cookie("tm_admin", token, getAdminCookieOptions(req));
+    return res.json({ user: { ...adminUser, password: undefined }, isAdmin: true });
+  }
+
   const user = dbUsers.get(cleanEmail);
   if (!user || user.isBlocked || !verifyPassword(password, String(user.password || ""))) {
     return res.status(401).json({ error: "Invalid email or password." });
@@ -712,7 +758,7 @@ async function callLicenseSeatAPI(
   const secret = process.env.LICENSESEAT_SECRET_KEY?.trim();
   if (!secret) throw new Error('LICENSESEAT_SECRET_KEY is not configured.');
   const productSlug = process.env.LICENSESEAT_PRODUCT_SLUG?.trim() || 'teacher-mate';
-  const configuredPlanKey = process.env.LICENSESEAT_PLAN_KEY?.trim();
+  const configuredPlanKey = getLicenseSeatPlanKey(planId);
   
   const candidatePlanKeys = Array.from(new Set([
     ...(configuredPlanKey ? [configuredPlanKey] : []),
@@ -731,6 +777,7 @@ async function callLicenseSeatAPI(
   let response: Response | null = null;
   let result: any = null;
   let successfulPlanKey = '';
+  let networkErrorOccurred = false;
 
   for (const planKey of candidatePlanKeys) {
     console.log(`[LicenseSeat] Issuing license via official API for ${email} (${name}) on product "${productSlug}" with plan_key: "${planKey}"`);
@@ -785,8 +832,14 @@ async function callLicenseSeatAPI(
       const errDetail = result?.error?.message || result?.error?.code || result?.message || JSON.stringify(result) || '';
       lastError = new Error(`LicenseSeat API error (${response?.status || 500}): ${errDetail}`);
     } catch (err) {
+      networkErrorOccurred = true;
       lastError = err;
+      break;
     }
+  }
+
+  if (networkErrorOccurred) {
+    throw lastError || new Error('LicenseSeat request timed out or failed before receiving a response.');
   }
 
   if (!response || (response.status !== 201 && response.status !== 200)) {
@@ -1836,14 +1889,17 @@ app.post("/api/ai/generate", async (req, res) => {
 });
 
 function getLicenseSeatPlanKey(planId: string): string {
-  return process.env.LICENSESEAT_PLAN_KEY?.trim() || 'personal-lifetime';
+  const normalizedPlan = String(planId || 'pro').trim().toUpperCase();
+  return process.env.LICENSESEAT_PLAN_KEY?.trim()
+    || process.env[`LICENSESEAT_PLAN_KEY_${normalizedPlan}`]?.trim()
+    || 'personal-lifetime';
 }
 
 async function createLicenseSeatLicense(order: PaymentOrder, checkoutId: string) {
   const secret = process.env.LICENSESEAT_SECRET_KEY?.trim();
   if (!secret) throw new Error('LICENSESEAT_SECRET_KEY is not configured.');
   const productSlug = process.env.LICENSESEAT_PRODUCT_SLUG?.trim() || 'teacher-mate';
-  const configuredPlanKey = process.env.LICENSESEAT_PLAN_KEY?.trim();
+  const configuredPlanKey = getLicenseSeatPlanKey(order.planId);
 
   const candidatePlanKeys = Array.from(new Set([
     ...(configuredPlanKey ? [configuredPlanKey] : []),
@@ -1862,6 +1918,7 @@ async function createLicenseSeatLicense(order: PaymentOrder, checkoutId: string)
   let response: Response | null = null;
   let result: any = null;
   let successfulPlanKey = '';
+  let networkErrorOccurred = false;
 
   for (const planKey of candidatePlanKeys) {
     console.log(`[LicenseSeat] Creating checkout license for order ${order.orderId} (${order.userEmail}) on product "${productSlug}" with plan_key: "${planKey}"`);
@@ -1903,8 +1960,15 @@ async function createLicenseSeatLicense(order: PaymentOrder, checkoutId: string)
       lastError = new Error(`LicenseSeat could not create the purchased license: ${errDetail || (response ? response.status : 500)}`) as Error & { status?: number };
       if (response) lastError.status = response.status;
     } catch (err) {
+      // Stop immediately on ambiguous network/timeout failures so we never blindly issue duplicate licenses.
+      networkErrorOccurred = true;
       lastError = err;
+      break;
     }
+  }
+
+  if (networkErrorOccurred) {
+    throw lastError || new Error('LicenseSeat request timed out or failed before receiving a response.');
   }
 
   if (!response || (response.status !== 201 && response.status !== 200)) {
@@ -1950,9 +2014,13 @@ async function sendLicenseEmail(order: PaymentOrder, licenseKey: string): Promis
     schoolName: u?.schoolName
   });
 
-  // Just after emailing him his license key, send admin notification to abdallahbourrich66@gmail.com
+  if (!result.success) {
+    throw new Error(result.error || 'SMTP delivery failed');
+  }
+
+  // Just after emailing the customer their license key, send admin notification to abdallahbourrich66@gmail.com
   try {
-    await sendAdminNotificationEmailViaNodemailer({
+    const adminResult = await sendAdminNotificationEmailViaNodemailer({
       eventType: 'successful_payment',
       fullName: order.userName || u?.fullName || order.userEmail,
       email: order.userEmail,
@@ -1969,23 +2037,41 @@ async function sendLicenseEmail(order: PaymentOrder, licenseKey: string): Promis
       invoiceNumber: `INV-${order.orderId.slice(0, 8).toUpperCase()}`,
       timestamp: new Date().toISOString()
     });
-    console.log(`[Admin Notification] Successfully notified abdallahbourrich66@gmail.com of successful payment for ${order.userEmail}`);
+    if (adminResult.success) {
+      console.log(`[Admin Notification] Successfully notified abdallahbourrich66@gmail.com of successful payment for ${order.userEmail}`);
+    } else {
+      console.warn('[Admin Notification Warning in sendLicenseEmail]:', adminResult.error);
+    }
   } catch (adminMailErr) {
     console.warn('[Admin Notification Error in sendLicenseEmail]:', adminMailErr);
   }
 
-  if (result.success && result.messageId) {
-    return result.messageId;
-  }
-  return `nodemail-${Date.now()}`;
+  return result.messageId || `nodemail-${Date.now()}`;
+}
+
+function getChargilyConfig(): { key: string; mode: 'test' | 'live'; baseUrl: string } | null {
+  const raw = process.env.CHARGILY_SECRET_KEY;
+  if (!raw) return null;
+  const cleaned = raw
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .replace(/^Bearer\s+/i, '')
+    .trim();
+  if (!/^(test|live)_sk_[A-Za-z0-9_-]+$/.test(cleaned)) return null;
+  const mode: 'test' | 'live' = cleaned.startsWith('test_sk_') ? 'test' : 'live';
+  const baseUrl = mode === 'test'
+    ? 'https://pay.chargily.net/test/api/v2'
+    : 'https://pay.chargily.net/api/v2';
+  return { key: cleaned, mode, baseUrl };
 }
 
 // Persist the checkout intent before contacting Chargily, so a process restart cannot lose its reference.
 app.post("/api/checkout/chargily", async (req, res) => {
   let order: PaymentOrder | undefined;
   try {
-    const chargilyKey = process.env.CHARGILY_SECRET_KEY?.trim();
-    if (!chargilyKey || !/^(test|live)_sk_/.test(chargilyKey)) {
+    const chargily = getChargilyConfig();
+    if (!chargily) {
       return res.status(503).json({ error: "Chargily Pay is not configured with a valid V2 API secret key." });
     }
     const { planId, userEmail, userName, orderId: requestedOrderId, promoCode } = req.body || {};
@@ -2050,7 +2136,6 @@ app.post("/api/checkout/chargily", async (req, res) => {
       throw error;
     }
 
-    const baseUrl = chargilyKey.startsWith('test_sk_') ? 'https://pay.chargily.net/test/api/v2' : 'https://pay.chargily.net/api/v2';
     const returnUrl = new URL('/', appUrl);
     returnUrl.searchParams.set('chargily_order', orderId);
     const failureUrl = new URL('/', appUrl);
@@ -2058,9 +2143,13 @@ app.post("/api/checkout/chargily", async (req, res) => {
     failureUrl.searchParams.set('payment_failed', '1');
     let chargilyRes: Response;
     try {
-      chargilyRes = await fetch(`${baseUrl}/checkouts`, {
+      chargilyRes = await fetch(`${chargily.baseUrl}/checkouts`, {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${chargilyKey}`, 'Content-Type': 'application/json' },
+        headers: {
+          'Authorization': `Bearer ${chargily.key}`,
+          'Content-Type': 'application/json',
+          'Accept': 'application/json'
+        },
         signal: AbortSignal.timeout(15_000),
         body: JSON.stringify({
           amount: planPrice,
@@ -2085,6 +2174,15 @@ app.post("/api/checkout/chargily", async (req, res) => {
         await paymentStore.updateOrder(orderId, { status: 'failed', checkoutStatus: 'failed' });
       } else {
         await paymentStore.updateOrder(orderId, { status: 'pending', checkoutStatus: 'unknown' });
+      }
+      if (chargilyRes.status === 401) {
+        console.error(
+          `Chargily checkout creation failed: 401 (${chargily.mode} mode, key length ${chargily.key.length}). Verify that CHARGILY_SECRET_KEY in Secrets matches an active ${chargily.mode} secret key in your Chargily Pay V2 dashboard.`
+        );
+        return res.status(502).json({
+          error: `Chargily Pay (${chargily.mode} mode) rejected CHARGILY_SECRET_KEY (401 Unauthenticated). Update it with an active ${chargily.mode} secret key from your Chargily dashboard and restart the server.`,
+          orderId
+        });
       }
       console.error('Chargily checkout creation failed:', chargilyRes.status, data);
       return res.status(502).json({
@@ -2115,13 +2213,12 @@ app.get("/api/checkout/chargily/status/:orderId", async (req, res) => {
     let order = await paymentStore.getOrder(orderId);
     if (!order) return res.status(404).json({ status: 'unknown' });
 
-    const chargilyKey = process.env.CHARGILY_SECRET_KEY?.trim();
+    const chargily = getChargilyConfig();
     // Proactively poll Chargily checkout API if pending and checkoutId exists
-    if (order.status !== 'paid' && order.checkoutId && chargilyKey) {
+    if (order.status !== 'paid' && order.checkoutId && chargily) {
       try {
-        const baseUrl = chargilyKey.startsWith('test_sk_') ? 'https://pay.chargily.net/test/api/v2' : 'https://pay.chargily.net/api/v2';
-        const chkRes = await fetch(`${baseUrl}/checkouts/${order.checkoutId}`, {
-          headers: { 'Authorization': `Bearer ${chargilyKey}`, 'Content-Type': 'application/json' },
+        const chkRes = await fetch(`${chargily.baseUrl}/checkouts/${order.checkoutId}`, {
+          headers: { 'Authorization': `Bearer ${chargily.key}`, 'Content-Type': 'application/json', 'Accept': 'application/json' },
           signal: AbortSignal.timeout(5_000)
         });
         if (chkRes.ok) {
@@ -2155,6 +2252,14 @@ app.get("/api/checkout/chargily/status/:orderId", async (req, res) => {
                     u.licenseStatus = 'active';
                     u.licensePlan = latestOrder.planId;
                     await persistUser(u);
+                  }
+
+                  if (latestOrder.promoCode) {
+                    const promo = dbPromoCodes.get(latestOrder.promoCode.toUpperCase());
+                    if (promo) {
+                      promo.uses = (promo.uses || 0) + 1;
+                      await persistPromoCode(promo);
+                    }
                   }
 
                   let emailId: string | undefined;
@@ -2210,7 +2315,7 @@ app.get("/api/checkout/chargily/status/:orderId", async (req, res) => {
     return res.json({
       status: order.status === 'creating' ? 'pending' : order.status,
       licenseKey: order.licenseKey,
-      emailSent: order.fulfillmentStatus === 'email_sent' || order.fulfillmentStatus === 'license_created',
+      emailSent: order.fulfillmentStatus === 'email_sent',
       needsSupport: needsManualReconciliation(order),
       user: userSafe
     });
@@ -2220,7 +2325,8 @@ app.get("/api/checkout/chargily/status/:orderId", async (req, res) => {
 });
 
 app.post("/api/webhooks/chargily", async (req, res) => {
-  const secret = process.env.CHARGILY_SECRET_KEY?.trim();
+  const chargily = getChargilyConfig();
+  const secret = chargily?.key;
   const signature = req.get('signature');
   const rawBody = (req as express.Request & { rawBody?: Buffer }).rawBody;
   if (!secret || !signature || !rawBody) return res.status(400).json({ error: 'Missing Chargily webhook signature or server configuration.' });
@@ -2264,15 +2370,6 @@ app.post("/api/webhooks/chargily", async (req, res) => {
 
       const claim = await paymentStore.claimOrder(orderId, PAYMENT_LEASE_MS);
       if (claim === 'busy') return res.status(503).json({ error: 'This order is being processed; retry shortly.' });
-      
-      // Increment promo code usage and persist to PostgreSQL
-      if (order.promoCode) {
-        const promo = dbPromoCodes.get(order.promoCode.toUpperCase());
-        if (promo) {
-          promo.uses = (promo.uses || 0) + 1;
-          await persistPromoCode(promo);
-        }
-      }
 
       claimedOrderId = orderId;
       order = {
@@ -2343,6 +2440,15 @@ app.post("/api/webhooks/chargily", async (req, res) => {
             u.licenseStatus = 'active';
             u.licensePlan = order.planId;
             await persistUser(u);
+          }
+
+          // Increment promo code usage once when fulfilling a paid order
+          if (order.promoCode) {
+            const promo = dbPromoCodes.get(order.promoCode.toUpperCase());
+            if (promo) {
+              promo.uses = (promo.uses || 0) + 1;
+              await persistPromoCode(promo);
+            }
           }
 
           await paymentStore.updateOrder(orderId, {
@@ -2492,32 +2598,34 @@ async function startServer() {
     paymentStore = new MemoryPaymentStore();
   }
 
-  try {
-    await initSolidDatabase();
-    // Migrate legacy plaintext passwords to salted scrypt hashes on startup.
-    for (const user of new Set(dbUsers.values())) {
-      if (user?.password && !String(user.password).startsWith("scrypt$")) {
-        user.password = hashPassword(String(user.password));
-        await persistUser(user);
+  if (process.env.NODE_ENV !== 'test') {
+    try {
+      await initSolidDatabase();
+      // Migrate legacy plaintext passwords to salted scrypt hashes on startup.
+      for (const user of new Set(dbUsers.values())) {
+        if (user?.password && !String(user.password).startsWith("scrypt$")) {
+          user.password = hashPassword(String(user.password));
+          await persistUser(user);
+        }
       }
+      console.log('[SolidDB] Solid PostgreSQL database successfully loaded and synchronized.');
+    } catch (error) {
+      console.warn('Could not initialize solid database on startup:', error);
     }
-    console.log('[SolidDB] Solid PostgreSQL database successfully loaded and synchronized.');
-  } catch (error) {
-    console.warn('Could not initialize solid database on startup:', error);
-  }
 
-  try {
-    dbPricingSettings = await loadPricingSettings();
-    console.log('Pricing settings loaded from database storage.');
-  } catch (error) {
-    console.warn('Could not load pricing settings from database on startup:', error);
-  }
+    try {
+      dbPricingSettings = await loadPricingSettings();
+      console.log('Pricing settings loaded from database storage.');
+    } catch (error) {
+      console.warn('Could not load pricing settings from database on startup:', error);
+    }
 
-  try {
-    dbDownloadSettings = await loadDownloadSettings();
-    console.log('Download settings loaded from database storage.');
-  } catch (error) {
-    console.warn('Could not load download settings from database on startup:', error);
+    try {
+      dbDownloadSettings = await loadDownloadSettings();
+      console.log('Download settings loaded from database storage.');
+    } catch (error) {
+      console.warn('Could not load download settings from database on startup:', error);
+    }
   }
 
   if (process.env.NODE_ENV !== "production") {

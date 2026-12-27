@@ -49,6 +49,14 @@ export function loadSmtpSettings(): SmtpConfig {
   if (process.env.GMAIL_APP_PASS) config.pass = process.env.GMAIL_APP_PASS;
   if (process.env.SMTP_HOST) config.host = process.env.SMTP_HOST;
   if (process.env.SMTP_PORT) config.port = Number(process.env.SMTP_PORT);
+  if (process.env.SMTP_SECURE !== undefined && process.env.SMTP_SECURE !== '') {
+    config.secure = process.env.SMTP_SECURE === 'true' || process.env.SMTP_SECURE === '1';
+  }
+  if (process.env.SMTP_SERVICE) {
+    config.service = process.env.SMTP_SERVICE;
+  } else if (process.env.SMTP_HOST && process.env.SMTP_HOST.trim().toLowerCase() !== 'smtp.gmail.com') {
+    config.service = 'custom';
+  }
   if (process.env.SMTP_FROM_NAME) config.fromName = process.env.SMTP_FROM_NAME;
   if (process.env.SMTP_FROM_EMAIL) config.fromEmail = process.env.SMTP_FROM_EMAIL;
 
