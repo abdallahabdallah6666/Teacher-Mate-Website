@@ -26,19 +26,23 @@ export const DEFAULT_SMTP_CONFIG: SmtpConfig = {
   fromEmail: 'teachermatehelp@gmail.com'
 };
 
+let runtimeSmtpPassword: string | null = null;
+
 export function loadSmtpSettings(): SmtpConfig {
   let config: SmtpConfig = { ...DEFAULT_SMTP_CONFIG };
 
   if (fs.existsSync(SETTINGS_FILE)) {
     try {
       const data = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf-8'));
-      config = { ...config, ...data };
+      const { pass: _ignoredDiskPass, ...nonSecretData } = data || {};
+      config = { ...config, ...nonSecretData };
     } catch (e) {
       console.warn('[SMTP] Could not parse smtp-settings.json:', e);
     }
   }
 
-  // Environment variables take precedence if present
+  // Never persist SMTP password on disk; prefer environment variables, then in-memory runtime override
+  config.pass = runtimeSmtpPassword || '';
   if (process.env.SMTP_USER) config.user = process.env.SMTP_USER;
   if (process.env.SMTP_PASS) config.pass = process.env.SMTP_PASS;
   if (process.env.GMAIL_USER) config.user = process.env.GMAIL_USER;
@@ -53,9 +57,14 @@ export function loadSmtpSettings(): SmtpConfig {
 
 export function saveSmtpSettings(newSettings: Partial<SmtpConfig>): SmtpConfig {
   const current = loadSmtpSettings();
+  const updatedPass = newSettings.pass && newSettings.pass.trim() ? newSettings.pass.trim() : current.pass;
+  if (newSettings.pass && newSettings.pass.trim()) {
+    runtimeSmtpPassword = newSettings.pass.trim();
+  }
   const updated: SmtpConfig = {
     ...current,
     ...newSettings,
+    pass: updatedPass,
     port: Number(newSettings.port) || 587,
     secure: Boolean(newSettings.secure)
   };
@@ -63,8 +72,10 @@ export function saveSmtpSettings(newSettings: Partial<SmtpConfig>): SmtpConfig {
   try {
     const dir = path.dirname(SETTINGS_FILE);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(updated, null, 2), 'utf-8');
-    console.log('[SMTP] Settings updated successfully.');
+    // Store only non-secret SMTP settings on disk; keep passwords in environment variables.
+    const { pass: _omitPass, ...diskSettings } = updated;
+    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(diskSettings, null, 2), 'utf-8');
+    console.log('[SMTP] Non-secret settings updated successfully.');
   } catch (err) {
     console.error('[SMTP] Failed to save settings to disk:', err);
   }
@@ -90,14 +101,11 @@ export function createSmtpTransporter(config: SmtpConfig) {
     auth: {
       user: config.user.trim(),
       pass: config.pass.trim()
-    },
-    tls: {
-      rejectUnauthorized: false
     }
   });
 }
 
-function escapeHtml(val: string): string {
+export function escapeHtml(val: string): string {
   return String(val).replace(/[&<>"']/g, c => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
   })[c] as string);
@@ -270,7 +278,7 @@ export async function sendResetCodeEmailViaNodemailer(email: string, code: strin
       <p>مرحباً أستاذنا الفاضل،</p>
       <p>رمز إعادة تعيين كلمة المرور الخاص بك هو:</p>
       <div style="font-size: 24px; font-weight: bold; color: #0d9488; text-align: center; padding: 15px; border: 2px dashed #0d9488; margin: 20px 0;">
-        ${code}
+        ${escapeHtml(code)}
       </div>
       <p>يرجى استخدامه في التطبيق لإكمال عملية تغيير كلمة المرور.</p>
     </div>
@@ -307,6 +315,11 @@ export async function sendInquiryReplyEmailViaNodemailer(params: {
   const subject = `${params.isSOS ? '🚨 [رد عاجل SOS] ' : 'رد الدعم الفني: '}${params.subject} - رفيق المعلم الجزائري`;
   const text = `مرحباً الأستاذ(ة) ${params.userName || ''}،\n\nنحيطكم علماً بأنه قد تم الرد على استفساركم: "${params.subject}"\n\nرد الإدارة الفنية:\n${params.adminReply}\n\nرسالتكم الأصلية:\n${params.originalMessage}\n\nيمكنكم أيضاً متابعة استفساراتكم عبر بوابة الموقع في قسم الاستفسارات.\n\nمع أطيب التحيات،\nفريق الدعم الفني - رفيق المعلم الجزائري`;
 
+  const safeUserName = escapeHtml(params.userName || 'الفاضل(ة)');
+  const safeSubject = escapeHtml(params.subject || '');
+  const safeAdminReply = escapeHtml(params.adminReply || '');
+  const safeOriginalMessage = escapeHtml(params.originalMessage || '');
+
   const html = `
     <div dir="rtl" style="font-family: Arial, Tahoma, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff; color: #1e293b;">
       <div style="text-align: center; border-bottom: 2px solid #0d9488; padding-bottom: 16px; margin-bottom: 20px;">
@@ -317,25 +330,25 @@ export async function sendInquiryReplyEmailViaNodemailer(params: {
       </div>
 
       <p style="font-size: 15px; margin: 0 0 16px 0;">
-        تحية طيبة الأستاذ(ة) <strong>${params.userName || 'الفاضل(ة)'}</strong>،
+        تحية طيبة الأستاذ(ة) <strong>${safeUserName}</strong>،
       </p>
 
       <p style="font-size: 14px; line-height: 1.6; color: #334155; margin: 0 0 16px 0;">
-        تمت معالجة استفساركم بخصوص: <strong style="color: #0f172a;">${params.subject}</strong>
+        تمت معالجة استفساركم بخصوص: <strong style="color: #0f172a;">${safeSubject}</strong>
       </p>
 
       <div style="background: #f0fdf4; border-right: 4px solid #0d9488; padding: 16px; border-radius: 8px; margin: 20px 0;">
         <div style="font-weight: bold; color: #0d9488; font-size: 14px; margin-bottom: 8px;">
           رد المشرف الفني (Admin Technical Response):
         </div>
-        <div style="font-size: 14px; line-height: 1.8; color: #0f172a; white-space: pre-wrap;">${params.adminReply}</div>
+        <div style="font-size: 14px; line-height: 1.8; color: #0f172a; white-space: pre-wrap;">${safeAdminReply}</div>
       </div>
 
       <div style="background: #f8fafc; border: 1px solid #e2e8f0; padding: 14px; border-radius: 8px; margin: 20px 0;">
         <div style="font-weight: bold; color: #64748b; font-size: 12px; margin-bottom: 6px;">
           نص استفساركم الأصلي:
         </div>
-        <div style="font-size: 13px; color: #475569; line-height: 1.6; white-space: pre-wrap;">${params.originalMessage}</div>
+        <div style="font-size: 13px; color: #475569; line-height: 1.6; white-space: pre-wrap;">${safeOriginalMessage}</div>
       </div>
 
       <p style="font-size: 13px; color: #64748b; line-height: 1.6; margin: 20px 0 0 0;">

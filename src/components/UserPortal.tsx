@@ -341,7 +341,7 @@ export const UserPortal: React.FC<UserPortalProps> = ({
                 <div>
                   <div className="text-xs text-slate-500 font-medium">مفتاح التفعيل الخاص بك:</div>
                   <div className="text-xl sm:text-2xl font-mono font-extrabold text-[#1E3A8A] tracking-wider mt-1">
-                    {user.licenseKey || 'TC-ALG-PRO-8899-X2K1'}
+                    {user.licenseKey || '—'}
                   </div>
                 </div>
 

@@ -720,7 +720,7 @@ export const TeacherHub: React.FC<TeacherHubProps> = ({
           const activePromoCode = licenseDetails?.promoCode || currentUser.promoCode;
           const discountPercent = licenseDetails?.discountPercent || (activePromoCode ? 10 : 0);
           const realPricePaid = licenseDetails?.amountDZD || currentUser.amountPaidDZD || (activePromoCode ? Math.round(originalPrice * (1 - discountPercent / 100)) : originalPrice);
-          const activeKey = licenseDetails?.key || currentUser.licenseKey || 'TC-ALG-PRO-8899-X2K1';
+          const activeKey = licenseDetails?.key || currentUser.licenseKey || '';
           const invoiceNum = licenseDetails?.invoiceNumber || (currentUser.invoiceNumber || `INV-DZ-${validPaymentDate.getFullYear()}-8899`);
 
           return (

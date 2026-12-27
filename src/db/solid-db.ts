@@ -10,7 +10,6 @@ export const dbLicenses = new Map<string, any>();
 export const dbInquiries = new Map<string, any>();
 export const dbPromoCodes = new Map<string, any>();
 export const dbTutorials = new Map<string, any>();
-export const dbBlogPosts = new Map<string, any>();
 
 let saveTimeout: NodeJS.Timeout | null = null;
 export function scheduleSaveDiskBackup() {
@@ -23,7 +22,6 @@ export function scheduleSaveDiskBackup() {
         inquiries: Array.from(dbInquiries.entries()),
         promoCodes: Array.from(dbPromoCodes.entries()),
         tutorials: Array.from(dbTutorials.entries()),
-        blogPosts: Array.from(dbBlogPosts.entries()),
       };
       const dir = path.dirname(DB_STORAGE_FILE);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -41,11 +39,9 @@ export async function persistUser(user: any): Promise<void> {
   const cleanEmail = String(user.email || '').trim().toLowerCase();
   if (!cleanEmail) return;
 
-  // 1. Update in-memory Map
+  // 1. Update in-memory Map (always keyed by normalized lowercase email)
+  user.email = cleanEmail;
   dbUsers.set(cleanEmail, user);
-  if (user.email && user.email !== cleanEmail) {
-    dbUsers.set(user.email, user);
-  }
   scheduleSaveDiskBackup();
 
   // 2. Persist to PostgreSQL Database
@@ -263,29 +259,7 @@ export async function persistInquiry(inq: any): Promise<void> {
 
   try {
     const pool = createPool();
-    await pool.query(`
-      INSERT INTO inquiries (
-        inquiry_id, user_id, full_name, email, phone, wilaya, subject,
-        category, message, response, status, is_sos, priority, admin_reply,
-        replied_at, closed_at, data, created_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, NOW())
-      ON CONFLICT (id) DO UPDATE SET
-        full_name = EXCLUDED.full_name,
-        email = EXCLUDED.email,
-        phone = EXCLUDED.phone,
-        wilaya = EXCLUDED.wilaya,
-        subject = EXCLUDED.subject,
-        category = EXCLUDED.category,
-        message = EXCLUDED.message,
-        response = EXCLUDED.response,
-        status = EXCLUDED.status,
-        is_sos = EXCLUDED.is_sos,
-        priority = EXCLUDED.priority,
-        admin_reply = EXCLUDED.admin_reply,
-        replied_at = EXCLUDED.replied_at,
-        closed_at = EXCLUDED.closed_at,
-        data = EXCLUDED.data;
-    `, [
+    const values = [
       inqId,
       inq.userId || null,
       inq.userName || inq.fullName || 'Teacher',
@@ -303,7 +277,38 @@ export async function persistInquiry(inq: any): Promise<void> {
       inq.repliedAt ? new Date(inq.repliedAt) : null,
       inq.closedAt ? new Date(inq.closedAt) : null,
       JSON.stringify(inq)
-    ]);
+    ];
+
+    const updateRes = await pool.query(`
+      UPDATE inquiries SET
+        user_id = $2,
+        full_name = $3,
+        email = $4,
+        phone = $5,
+        wilaya = $6,
+        subject = $7,
+        category = $8,
+        message = $9,
+        response = $10,
+        status = $11,
+        is_sos = $12,
+        priority = $13,
+        admin_reply = $14,
+        replied_at = $15,
+        closed_at = $16,
+        data = $17
+      WHERE inquiry_id = $1;
+    `, values);
+
+    if (updateRes.rowCount === 0) {
+      await pool.query(`
+        INSERT INTO inquiries (
+          inquiry_id, user_id, full_name, email, phone, wilaya, subject,
+          category, message, response, status, is_sos, priority, admin_reply,
+          replied_at, closed_at, data, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, NOW());
+      `, values);
+    }
   } catch (err) {
     console.error('[SolidDB] Error persisting inquiry to PostgreSQL:', err);
   }
@@ -325,7 +330,7 @@ export async function deleteInquiryFromDb(inqId: string): Promise<boolean> {
 }
 
 // -------------------------------------------------------------
-// TUTORIALS & BLOG OPERATIONS
+// TUTORIALS OPERATIONS
 // -------------------------------------------------------------
 export async function persistTutorial(tut: any): Promise<void> {
   const tutId = String(tut.id || `tut-${Date.now()}`).trim();
@@ -385,66 +390,6 @@ export async function deleteTutorialFromDb(id: string): Promise<boolean> {
   }
 }
 
-export async function persistBlogPost(post: any): Promise<void> {
-  const postId = String(post.id || `post-${Date.now()}`).trim();
-  post.id = postId;
-
-  dbBlogPosts.set(postId, post);
-  scheduleSaveDiskBackup();
-
-  try {
-    const pool = createPool();
-    await pool.query(`
-      INSERT INTO blog_posts (
-        id, title_ar, title_fr, excerpt_ar, excerpt_fr, category,
-        publish_date, read_time, author, content_ar, image_url, data, created_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
-      ON CONFLICT (id) DO UPDATE SET
-        title_ar = EXCLUDED.title_ar,
-        title_fr = EXCLUDED.title_fr,
-        excerpt_ar = EXCLUDED.excerpt_ar,
-        excerpt_fr = EXCLUDED.excerpt_fr,
-        category = EXCLUDED.category,
-        publish_date = EXCLUDED.publish_date,
-        read_time = EXCLUDED.read_time,
-        author = EXCLUDED.author,
-        content_ar = EXCLUDED.content_ar,
-        image_url = EXCLUDED.image_url,
-        data = EXCLUDED.data;
-    `, [
-      postId,
-      post.titleAr || '',
-      post.titleFr || null,
-      post.excerptAr || null,
-      post.excerptFr || null,
-      post.category || 'Pedagogical Guidelines',
-      post.publishDate || new Date().toISOString().split('T')[0],
-      post.readTime || '5 min',
-      post.author || 'Pedagogical Inspector',
-      post.contentAr || '',
-      post.imageUrl || null,
-      JSON.stringify(post)
-    ]);
-  } catch (err) {
-    console.error('[SolidDB] Error persisting blog post to PostgreSQL:', err);
-  }
-}
-
-export async function deleteBlogPostFromDb(id: string): Promise<boolean> {
-  const postId = String(id || '').trim();
-  dbBlogPosts.delete(postId);
-  scheduleSaveDiskBackup();
-
-  try {
-    const pool = createPool();
-    await pool.query('DELETE FROM blog_posts WHERE id = $1;', [postId]);
-    return true;
-  } catch (err) {
-    console.error('[SolidDB] Error deleting blog post from PostgreSQL:', err);
-    return false;
-  }
-}
-
 // -------------------------------------------------------------
 // MASTER BOOTSTRAP: Load all data from PostgreSQL & sync backup
 // -------------------------------------------------------------
@@ -470,9 +415,6 @@ export async function initSolidDatabase(initialUser?: any, initialLicense?: any)
       }
       if (Array.isArray(data.tutorials)) {
         for (const [k, v] of data.tutorials) dbTutorials.set(k, v);
-      }
-      if (Array.isArray(data.blogPosts)) {
-        for (const [k, v] of data.blogPosts) dbBlogPosts.set(k, v);
       }
       console.log(`[SolidDB] Pre-loaded from disk backup: ${dbUsers.size} users, ${dbLicenses.size} licenses, ${dbPromoCodes.size} promos`);
     } catch (e) {
@@ -505,7 +447,7 @@ export async function initSolidDatabase(initialUser?: any, initialLicense?: any)
         email: cleanEmail,
         fullName: row.full_name,
         role: row.role || 'user',
-        password: row.password || parsedData.password || 'teacher123',
+        password: row.password || parsedData.password || '',
         phoneNumber: row.phone_number || parsedData.phoneNumber || '',
         wilaya: row.wilaya || '16 - Algiers',
         primaryGrade: row.primary_grade || '4AP',
@@ -620,40 +562,19 @@ export async function initSolidDatabase(initialUser?: any, initialLicense?: any)
       dbTutorials.set(row.id, tutObj);
     }
 
-    // Query all blog posts from PostgreSQL
-    const blogRes = await pool.query('SELECT * FROM blog_posts ORDER BY created_at ASC;');
-    for (const row of blogRes.rows) {
-      if (!row.id) continue;
-      const postObj = {
-        id: row.id,
-        titleAr: row.title_ar,
-        titleFr: row.title_fr || '',
-        excerptAr: row.excerpt_ar || '',
-        excerptFr: row.excerpt_fr || '',
-        category: row.category || 'Pedagogical Guidelines',
-        publishDate: row.publish_date || (row.created_at ? new Date(row.created_at).toISOString().split('T')[0] : '2026-09-01'),
-        readTime: row.read_time || '5 min',
-        author: row.author || 'Pedagogical Inspector',
-        contentAr: row.content_ar || '',
-        imageUrl: row.image_url || '',
-        createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString()
-      };
-      dbBlogPosts.set(row.id, postObj);
-    }
-
-    console.log(`[SolidDB] Successfully loaded from PostgreSQL: ${dbUsers.size} users, ${dbLicenses.size} licenses, ${dbPromoCodes.size} promos, ${dbInquiries.size} inquiries, ${dbTutorials.size} tutorials, ${dbBlogPosts.size} blog posts.`);
+    console.log(`[SolidDB] Successfully loaded from PostgreSQL: ${dbUsers.size} users, ${dbLicenses.size} licenses, ${dbPromoCodes.size} promos, ${dbInquiries.size} inquiries, ${dbTutorials.size} tutorials.`);
 
     // 3. Sync any preloaded backup items to PostgreSQL if missing from PG
     if (dbUsers.size > 0 && usersRes.rows.length === 0) {
       for (const u of dbUsers.values()) await persistUser(u);
-    } else {
+    } else if (initialUser?.email) {
       // Ensure master admin is synced to PostgreSQL
       await persistUser(initialUser);
     }
 
     if (dbLicenses.size > 0 && licensesRes.rows.length === 0) {
       for (const l of dbLicenses.values()) await persistLicense(l);
-    } else {
+    } else if (initialLicense?.key) {
       await persistLicense(initialLicense);
     }
 

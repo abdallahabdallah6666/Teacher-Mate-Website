@@ -52,7 +52,7 @@ Configure these in the hosting provider's server-side environment/secret manager
 
 Optional limits: `AI_DAILY_REQUEST_LIMIT` (default 30), `AI_MAX_PROMPT_CHARS` (default 12000), and `GEMINI_MODEL` (default `gemini-2.5-flash`).
 
-Usage counts are persisted in PostgreSQL table `teacher_mate_ai_usage`, created automatically by the endpoint.
+Usage counts are persisted in PostgreSQL table `teacher_mate_ai_usage`, managed via `src/db/schema.ts` and Cloud SQL schema updates.
 
 ## Security notes
 

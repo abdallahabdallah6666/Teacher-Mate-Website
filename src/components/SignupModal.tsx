@@ -101,7 +101,7 @@ export const SignupModal: React.FC<SignupModalProps> = ({
 
             // Smooth successful payment: enter user directly into client side
             if (data.status === 'paid') {
-              const key = data.licenseKey || 'TC-ALG-PRO-8899-X2K1';
+              const key = data.licenseKey || '';
               setActivatedLicenseKey(key);
 
               const activeUser: UserProfile = (data.user && data.user.email) ? data.user : (currentUser ? {
@@ -190,10 +190,10 @@ export const SignupModal: React.FC<SignupModalProps> = ({
       return;
     }
 
-    if (password.length < 6) {
+    if (password.length < 12) {
       setError(
-        lang === 'ar' ? 'كلمة المرور يجب أن تتكون من 6 أحرف على الأقل' :
-        'Password must be at least 6 characters'
+        lang === 'ar' ? 'كلمة المرور يجب أن تتكون من 12 حرفاً على الأقل' :
+        'Password must be at least 12 characters'
       );
       return;
     }

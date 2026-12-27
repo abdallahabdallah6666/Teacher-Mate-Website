@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { X } from 'lucide-react';
 import { Language } from './Navbar';
 import { UserProfile } from '../types';
@@ -26,7 +26,26 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
+  useEffect(() => {
+    if (isOpen) {
+      setEmail(initialEmail || '');
+      setCode('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setStep('email');
+      setError(null);
+    }
+  }, [isOpen, initialEmail]);
+
   if (!isOpen) return null;
+
+  const parseJsonSafe = async (res: Response) => {
+    const ct = res.headers.get('content-type') || '';
+    if (ct.includes('application/json')) {
+      return res.json().catch(() => ({}));
+    }
+    return {};
+  };
 
   const handleSendCode = async () => {
     setLoading(true);
@@ -37,7 +56,7 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: email.trim().toLowerCase() })
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || (lang === 'ar' ? 'فشل إرسال الرمز' : 'Failed to send code'));
       setStep('verify');
     } catch (err: any) {
@@ -66,6 +85,10 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
   };
 
   const handleResetPassword = async () => {
+    if (newPassword.length < 12) {
+      setError(lang === 'ar' ? 'كلمة المرور يجب أن تتكون من 12 حرفاً على الأقل' : 'Password must be at least 12 characters');
+      return;
+    }
     if (newPassword !== confirmPassword) {
       setError(lang === 'ar' ? 'كلمات المرور غير متطابقة' : 'Passwords do not match');
       return;
@@ -78,7 +101,7 @@ export const ForgotPasswordModal: React.FC<ForgotPasswordModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: email.trim().toLowerCase(), code, newPassword })
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) throw new Error(data.error || (lang === 'ar' ? 'خطأ في تحديث كلمة المرور' : 'Failed to reset password'));
       
       onLoginSuccess(data.user);

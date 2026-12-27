@@ -13,16 +13,15 @@ service cloud.firestore {
     
     function isAdmin() {
       return isSignedIn() && (
-        request.auth.token.email == 'abdallahbourrich66@gmail.com' ||
-        request.auth.token.role == 'admin' ||
-        (request.auth.token.email != null && request.auth.token.email.matches('.*admin.*'))
+        (request.auth.token.email == 'abdallahbourrich66@gmail.com' && request.auth.token.email_verified == true) ||
+        request.auth.token.role == 'admin'
       );
     }
 
     // User profiles collection
     match /users/{userId} {
       allow read: if isOwner(userId) || isAdmin();
-      allow create: if isSignedIn();
+      allow create: if isOwner(userId);
       allow update: if isOwner(userId) || isAdmin();
       allow delete: if isAdmin();
     }

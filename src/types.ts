@@ -242,35 +242,6 @@ export interface SubjectModule {
   coefficient?: number;
 }
 
-export interface BlogPostComment {
-  id: string;
-  userName: string;
-  userRole?: string;
-  userWilaya?: string;
-  content: string;
-  createdAt: string;
-}
-
-export interface BlogPost {
-  id: string;
-  slug: string;
-  titleAr: string;
-  titleFr: string;
-  excerptAr: string;
-  excerptFr: string;
-  category: 'تحديثات التطبيق' | 'إرشادات بيداغوجية' | 'دليل التثبيت والبدء' | 'شروحات الفيديو' | 'الجيل الثاني' | 'تدريس الإنجليزية' | 'تقييم المكتسبات';
-  publishDate: string;
-  readTime: string;
-  author: string;
-  contentAr: string;
-  imageUrl: string;
-  videoUrl?: string;
-  isTutorial?: boolean;
-  likesCount?: number;
-  helpfulCount?: number;
-  comments?: BlogPostComment[];
-}
-
 export interface TutorialVideo {
   id: string;
   titleAr: string;

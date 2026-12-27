@@ -12,7 +12,8 @@ import {
   sendResetCodeEmailViaNodemailer,
   sendInquiryReplyEmailViaNodemailer,
   sendAdminNotificationEmailViaNodemailer,
-  ADMIN_NOTIFICATION_RECIPIENT
+  ADMIN_NOTIFICATION_RECIPIENT,
+  escapeHtml
 } from "./src/smtp.ts";
 import { createHmac, randomBytes, randomUUID, randomInt, timingSafeEqual, scryptSync } from "node:crypto";
 import { createPool } from "./src/db/index.ts";
@@ -51,42 +52,107 @@ import { DownloadSettings } from "./src/types.ts";
 dotenv.config();
 
 const app = express();
+app.set("trust proxy", 1);
 const PORT = 3000;
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || "").trim().toLowerCase();
-const ADMIN_SESSION_SECRET = process.env.ADMIN_SESSION_SECRET || "";
+const CONFIGURED_ADMIN_SECRET = (process.env.ADMIN_SESSION_SECRET || "").trim();
+const ADMIN_SESSION_SECRET = CONFIGURED_ADMIN_SECRET.length >= 32
+  ? CONFIGURED_ADMIN_SECRET
+  : randomBytes(32).toString("hex");
+if (CONFIGURED_ADMIN_SECRET.length < 32) {
+  console.warn("[Auth] ADMIN_SESSION_SECRET is missing or shorter than 32 chars; using an ephemeral in-memory secret for this process. Configure ADMIN_SESSION_SECRET in Secrets for persistent admin sessions.");
+}
 const AI_DAILY_LIMIT = Math.max(1, Number(process.env.AI_DAILY_REQUEST_LIMIT || 30));
 const AI_MAX_PROMPT_CHARS = Math.min(20000, Math.max(1000, Number(process.env.AI_MAX_PROMPT_CHARS || 12000)));
 
+function isSecureRequest(req: express.Request): boolean {
+  return Boolean(
+    req.secure ||
+    req.get("x-forwarded-proto") === "https" ||
+    process.env.NODE_ENV === "production"
+  );
+}
+
+function getAdminCookieOptions(req: express.Request): express.CookieOptions {
+  const secure = isSecureRequest(req);
+  if (secure) {
+    return {
+      httpOnly: true,
+      secure: true,
+      sameSite: "none",
+      partitioned: true,
+      path: "/api/admin",
+      maxAge: 8 * 60 * 60 * 1000
+    };
+  }
+  return {
+    httpOnly: true,
+    secure: false,
+    sameSite: "lax",
+    path: "/api/admin",
+    maxAge: 8 * 60 * 60 * 1000
+  };
+}
+
+function isSameOriginOrAllowed(req: express.Request): boolean {
+  const origin = req.get("origin");
+  if (!origin) return true; // Non-browser / same-origin requests without Origin header
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const expectedHost = String(req.get("x-forwarded-host") || req.get("host") || "").split(",")[0].trim().toLowerCase();
+    return Boolean(expectedHost && originHost === expectedHost);
+  } catch {
+    return false;
+  }
+}
+
 function hashPassword(password: string): string {
   const salt = randomBytes(16).toString("hex");
-  return `scrypt${salt}${scryptSync(password, salt, 64).toString("hex")}`;
+  return `scrypt$${salt}$${scryptSync(password, salt, 64).toString("hex")}`;
 }
 function verifyPassword(password: string, stored: string): boolean {
-  if (!stored) return false;
-  if (!stored.startsWith("scrypt$")) return stored === password;
-  const [, salt, expected] = stored.split("$");
+  if (!stored || !password) return false;
+  if (!stored.startsWith("scrypt$")) {
+    const a = Buffer.from(stored, "utf8");
+    const b = Buffer.from(password, "utf8");
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+  const parts = stored.split("$");
+  if (parts.length !== 3) return false;
+  const [, salt, expected] = parts;
+  if (!salt || !expected || !/^[0-9a-f]{128}$/i.test(expected)) return false;
   const actual = scryptSync(password, salt, 64);
   const expectedBuffer = Buffer.from(expected, "hex");
   return actual.length === expectedBuffer.length && timingSafeEqual(actual, expectedBuffer);
 }
 function signAdminSession(email: string): string {
-  if (!ADMIN_SESSION_SECRET || ADMIN_SESSION_SECRET.length < 32) throw new Error("ADMIN_SESSION_SECRET must be at least 32 characters.");
   const payload = Buffer.from(JSON.stringify({ email, exp: Date.now() + 8 * 60 * 60 * 1000 })).toString("base64url");
   const signature = createHmac("sha256", ADMIN_SESSION_SECRET).update(payload).digest("base64url");
   return `${payload}.${signature}`;
 }
+function hasValidAdminCookie(req: express.Request): boolean {
+  const raw = String(req.headers.cookie || "").split(";").map(v => v.trim()).find(v => v.startsWith("tm_admin="));
+  return verifyAdminSession(raw?.slice("tm_admin=".length) || "");
+}
 function verifyAdminSession(token: string): boolean {
-  if (!ADMIN_SESSION_SECRET || ADMIN_SESSION_SECRET.length < 32) return false;
+  if (!token) return false;
   const [payload, signature] = token.split(".");
   if (!payload || !signature) return false;
   const expected = createHmac("sha256", ADMIN_SESSION_SECRET).update(payload).digest();
   const supplied = Buffer.from(signature, "base64url");
   if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) return false;
-  try { const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")); return data.email === ADMIN_EMAIL && data.exp > Date.now(); } catch { return false; }
+  try {
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    return Boolean(ADMIN_EMAIL && data.email === ADMIN_EMAIL && data.exp > Date.now());
+  } catch {
+    return false;
+  }
 }
 function requireAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
-  const raw = String(req.headers.cookie || "").split(";").map(v => v.trim()).find(v => v.startsWith("tm_admin="));
-  if (!verifyAdminSession(raw?.slice("tm_admin=".length) || "")) return res.status(401).json({ error: "Administrator authentication required." });
+  if (!hasValidAdminCookie(req)) return res.status(401).json({ error: "Administrator authentication required." });
+  if (!["GET", "HEAD", "OPTIONS"].includes(req.method) && !isSameOriginOrAllowed(req)) {
+    return res.status(403).json({ error: "Cross-origin state-changing request rejected." });
+  }
   next();
 }
 
@@ -114,14 +180,13 @@ function getGeminiClient() {
   });
 }
 
-// Durable Solid Database for Users, Licenses, Promo Codes, Inquiries, Tutorials, and Posts
+// Durable Solid Database for Users, Licenses, Promo Codes, Inquiries, and Tutorials
 import {
   dbUsers,
   dbLicenses,
   dbInquiries,
   dbPromoCodes,
   dbTutorials,
-  dbBlogPosts,
   persistUser,
   deleteUserFromDb,
   persistLicense,
@@ -131,8 +196,6 @@ import {
   deleteInquiryFromDb,
   persistTutorial,
   deleteTutorialFromDb,
-  persistBlogPost,
-  deleteBlogPostFromDb,
   initSolidDatabase
 } from "./src/db/solid-db.ts";
 
@@ -141,45 +204,73 @@ let paymentStore: PaymentStore;
 
 // Forgot Password Routes
 app.post('/api/auth/forgot-password-code', async (req, res) => {
-  const { email } = req.body;
-  if (!email || !dbUsers.has(email.toLowerCase())) return res.status(404).json({ error: 'User not found' });
+  const rawEmail = req.body?.email;
+  if (typeof rawEmail !== 'string' || !rawEmail.trim().includes('@')) {
+    return res.status(400).json({ error: 'Valid email is required' });
+  }
+  const cleanEmail = rawEmail.trim().toLowerCase();
+  if (!dbUsers.has(cleanEmail)) {
+    // Return generic success to avoid leaking account existence
+    return res.json({ success: true });
+  }
   const code = randomInt(100000, 1000000).toString();
-  dbResetCodes.set(email.toLowerCase(), { code, expiresAt: Date.now() + 10 * 60 * 1000, email: email.toLowerCase(), attempts: 0 });
-  const result = await sendResetCodeEmailViaNodemailer(email, code);
+  dbResetCodes.set(cleanEmail, { code, expiresAt: Date.now() + 10 * 60 * 1000, email: cleanEmail, attempts: 0 });
+  const result = await sendResetCodeEmailViaNodemailer(cleanEmail, code);
   if (!result.success) return res.status(500).json({ error: result.error });
   res.json({ success: true });
 });
 
 app.post('/api/auth/verify-code', async (req, res) => {
-  const { email, code } = req.body;
-  const resetData = dbResetCodes.get(email.toLowerCase());
-  if (!resetData || resetData.expiresAt < Date.now() || resetData.attempts >= 5) return res.status(400).json({ error: 'Invalid or expired code' });
-  if (String(resetData.code) !== String(code)) { resetData.attempts += 1; return res.status(400).json({ error: 'Invalid or expired code' }); }
-  
+  const rawEmail = req.body?.email;
+  const code = req.body?.code;
+  if (typeof rawEmail !== 'string' || !code) {
+    return res.status(400).json({ error: 'Invalid or expired code' });
+  }
+  const cleanEmail = rawEmail.trim().toLowerCase();
+  const resetData = dbResetCodes.get(cleanEmail);
+  if (!resetData || resetData.expiresAt < Date.now() || resetData.attempts >= 5) {
+    return res.status(400).json({ error: 'Invalid or expired code' });
+  }
+  if (String(resetData.code) !== String(code)) {
+    resetData.attempts += 1;
+    return res.status(400).json({ error: 'Invalid or expired code' });
+  }
+
   resetData.verified = true;
-  dbResetCodes.set(email.toLowerCase(), resetData);
+  dbResetCodes.set(cleanEmail, resetData);
   res.json({ success: true });
 });
 
 app.post('/api/auth/reset-password', async (req, res) => {
-  const { email, code, newPassword } = req.body;
-  const resetData = dbResetCodes.get(email.toLowerCase());
-  if (!resetData || resetData.code !== code || !resetData.verified) return res.status(400).json({ error: 'Invalid verification' });
-  
+  const rawEmail = req.body?.email;
+  const { code, newPassword } = req.body || {};
+  if (typeof rawEmail !== 'string' || !code) {
+    return res.status(400).json({ error: 'Invalid verification' });
+  }
+  const cleanEmail = rawEmail.trim().toLowerCase();
+  const resetData = dbResetCodes.get(cleanEmail);
+  if (!resetData || resetData.expiresAt < Date.now() || String(resetData.code) !== String(code) || !resetData.verified) {
+    return res.status(400).json({ error: 'Invalid or expired verification' });
+  }
+
+  if (typeof newPassword !== 'string' || newPassword.length < 12) {
+    return res.status(400).json({ error: 'Password must be at least 12 characters.' });
+  }
+
   try {
     // Update password in local DB and solid PostgreSQL
-    const user = dbUsers.get(email.toLowerCase());
-    if (user) {
-      if (typeof newPassword !== 'string' || newPassword.length < 12) return res.status(400).json({ error: 'Password must be at least 12 characters.' });
-      user.password = hashPassword(newPassword);
-      dbUsers.set(email.toLowerCase(), user);
-      await persistUser(user);
+    const user = dbUsers.get(cleanEmail);
+    if (!user) {
+      dbResetCodes.delete(cleanEmail);
+      return res.status(400).json({ error: 'Invalid verification' });
     }
+    user.password = hashPassword(newPassword);
+    dbUsers.set(cleanEmail, user);
+    await persistUser(user);
 
-    dbResetCodes.delete(email.toLowerCase());
-    
-    // Refresh user state after password change
-    const updatedUser = dbUsers.get(email.toLowerCase());
+    dbResetCodes.delete(cleanEmail);
+
+    const updatedUser = dbUsers.get(cleanEmail);
     res.json({ user: { ...updatedUser, password: undefined } });
   } catch (e: any) {
     console.error('[Auth] Password reset failed:', e);
@@ -314,111 +405,16 @@ app.post("/api/admin/promos/delete", async (req, res) => {
 });
 
 app.post("/api/promos/validate", (req, res) => {
-  const { code } = req.body;
-  const promo = dbPromoCodes.get(code.toUpperCase());
+  const code = typeof req.body?.code === "string" ? req.body.code.trim().toUpperCase() : "";
+  if (!code) {
+    return res.status(400).json({ error: "Invalid or expired promo code" });
+  }
+  const promo = dbPromoCodes.get(code);
   if (!promo || !promo.isActive || (promo.maxUses && promo.uses >= promo.maxUses) || (promo.expirationDate && new Date(promo.expirationDate) < new Date())) {
     return res.status(400).json({ error: "Invalid or expired promo code" });
   }
   res.json({ success: true, promo });
 });
-
-// Seed Blog Posts
-const seedBlogPosts = [
-  {
-    id: 'post-1',
-    slug: 'preparing-english-fiches-ai-3ap-4ap-5ap',
-    titleAr: 'كيف تنجز مذكرات اللغة الإنجليزية الرسمية (English AI Fiches) وفق كتاب My Book of English؟',
-    titleFr: 'Comment préparer une fiche d\'Anglais officielle (3AP, 4AP, 5AP) avec l\'IA en un clic ?',
-    titleEn: 'How to prepare official English lesson plans (3AP, 4AP, 5AP) using AI according to My Book of English?',
-    excerptAr: 'اكتشف كيف يساعد تطبيق "Teacher Companion - English Edition" أستاذ الإنجليزية بالابتدائي في الجزائر في إعداد مذكرات الصوتيات Phonics، المحادثة الشفهية، والأنشطة الكتابية.',
-    excerptFr: "Découvrez comment Teacher Companion aide les enseignants d'anglais du primaire en Algérie à concevoir des fiches pédagogiques alignées sur le manuel officiel.",
-    excerptEn: 'Discover how Teacher Companion helps Algerian primary English teachers design lesson plans aligned with official textbooks.',
-    category: 'تدريس الإنجليزية',
-    publishDate: '10 أوت 2026',
-    readTime: '4 دقائق',
-    author: 'أ. مريم المفتشة التربوية للغة الإنجليزية',
-    imageUrl: 'https://images.unsplash.com/photo-1580582932707-520aed937b7b?auto=format&fit=crop&w=800&q=80',
-    contentAr: `تعتبر المذكرة التربوية لمادة اللغة الإنجليزية (Lesson Plan / Fiche Pédagogique) ركناً أساسياً لأستاذ اللغة الإنجليزية بالتعليم الابتدائي بالجزائر (3AP, 4AP, 5AP). ومع تطبيق منهاج "My Book of English"، يتطلب إعداد الدرس دقة في توزيع المراحل البيداغوجية: Warm-up, Presentation, Practice, & Production.
-
-يقدم برنامج **Teacher Companion (English Edition)** المساعد الذكي المدعوم بالذكاء الاصطناعي والمصمم خصيصاً وفق المنهاج الوزاري الرسمي.
-
-### أهم ميزات وحدة مذكرات الإنجليزية:
-1. **التوافق التام مع المقاطع الرسمية:** اختيار Sequence والمادة للسنوات 3AP، 4AP، و 5AP.
-2. **صياغة الصوتيات ومخارج الحروف (Phonics):** توفير بطاقات الفونكس وأوراق العمل المرفقة.
-3. **توليد الحوارات والثنائيات (Pair-work Dialogues):** إنشاء سيناريوهات محادثة تفاعلية مناسبة لمستوى التلاميذ.
-4. **التصدير الفوري:** طباعة وتصدير بصيغة PDF أو Word للتعديل الشخصي.`,
-    likesCount: 24,
-    helpfulCount: 18,
-    comments: [
-      {
-        id: 'c-1',
-        userName: 'أستاذ ياسين (ولاية سطيف)',
-        userRole: 'أستاذ سنة 4 ابتدائية',
-        userWilaya: '19 - سطيف',
-        content: 'تطبيق ممتااااز جداً! وفر علي عناء تحضير مذكرات الصوتيات Phonics والمقطع الثاني باللغة الإنجليزية.',
-        createdAt: '11 أوت 2026 - 14:30'
-      },
-      {
-        id: 'c-2',
-        userName: 'أستاذة مريم (ولاية وهران)',
-        userRole: 'أستاذة إنجليزية 3AP/5AP',
-        userWilaya: '31 - وهران',
-        content: 'بارك الله فيكم، التصدير لملفات Word وافقت عليه مفتشة المادة دون أي ملاحظات سلبيّة.',
-        createdAt: '12 أوت 2026 - 09:15'
-      }
-    ]
-  },
-  {
-    id: 'post-2',
-    slug: 'guide-primary-english-assessment-5ap',
-    titleAr: 'دليل تقييم مكتسبات مادة اللغة الإنجليزية للسنة الخامسة ابتدائي (5AP English Evaluation)',
-    titleFr: "Guide d'évaluation des acquis en Anglais 5AP pour les enseignants du primaire",
-    titleEn: 'Primary 5AP English Competency Assessment & Evaluation Guide',
-    excerptAr: 'شرح مفصل لمعايير تقييم الكفاءات الشفهية والكتابية وحساب النتائج والتقديرات الرسمية (أ، ب، ج، د) لمادة اللغة الإنجليزية.',
-    excerptFr: "Explication détaillée des critères d'évaluation des compétences orales et écrites en anglais 5AP.",
-    excerptEn: 'Detailed guide on oral & written evaluation criteria and automated grading for 5AP English.',
-    category: 'تقييم المكتسبات',
-    publishDate: '02 أوت 2026',
-    readTime: '6 دقائق',
-    author: 'فريق التطوير البيداغوجي للغات',
-    imageUrl: 'https://images.unsplash.com/photo-1434030216411-0b793f4b4173?auto=format&fit=crop&w=800&q=80',
-    contentAr: `يشكل تقييم مكتسبات مادة اللغة الإنجليزية للسنة الخامسة ابتدائي ركيزة أساسية لقياس مدى استيعاب المفردات، التفاعل الشفهي، وفهم النصوص البسيطة.
-
-يوفر تطبيق Teacher Companion دفتر تنقيط إلكتروني متوافق مع الميادين الأربعة: Listening, Speaking, Reading, and Writing، مما يوفر على الأستاذ ساعات طوال في حساب المعدلات وصياغة التقديرات البيداغوجية المعتمدة.`,
-    likesCount: 31,
-    helpfulCount: 22,
-    comments: [
-      {
-        id: 'c-3',
-        userName: 'أستاذ طارق (ولاية باتنة)',
-        userRole: 'أستاذ لغة إنجليزية',
-        userWilaya: '05 - باتنة',
-        content: 'دفتر تنقيط المكتسبات يحسب التقديرات تلقائياً وبدقة عالية جداً. شكراً جزيلاً.',
-        createdAt: '03 أوت 2026 - 18:20'
-      }
-    ]
-  },
-  {
-    id: 'post-3',
-    slug: 'chargily-pay-edahabia-english-license',
-    titleAr: 'كيف تشترِ وتفعّل رخصة "رفيق أستاذ الإنجليزية" فورياً بالبطاقة الذهبية عبر Chargily Pay؟',
-    titleFr: 'Comment activer votre licence Teacher Companion - English Edition via Chargily Pay ?',
-    titleEn: 'How to purchase & activate your Teacher Companion license via Chargily Pay (Edahabia / CIB)',
-    excerptAr: 'خطوات سهلة وآمنة لشراء رخصة الاستخدام بالبطاقة الذهبية CIB والحصول على مفتاح التفعيل الفوري لأستاذ الإنجليزية.',
-    excerptFr: 'Étapes simples pour acheter votre licence via le paiement électronique algérien Chargily Pay.',
-    excerptEn: 'Simple and secure steps to buy your license with Edahabia card and obtain your instant serial key.',
-    category: 'تحديثات التطبيق',
-    publishDate: '25 جولية 2026',
-    readTime: '3 دقائق',
-    author: 'قسم الدعم الفني',
-    imageUrl: 'https://images.unsplash.com/photo-1556742049-0a67e889b4f2?auto=format&fit=crop&w=800&q=80',
-    contentAr: `يمكن لأساتذة اللغة الإنجليزية في جميع الولايات تفعيل البرنامج فورياً باستخدام Chargily Pay v2 المعتمدة رسمياً بالبطاقة الذهبية (Edahabia) وبطاقات CIB البنكية.`,
-    likesCount: 19,
-    helpfulCount: 15,
-    comments: []
-  }
-];
-seedBlogPosts.forEach(p => dbBlogPosts.set(p.id, p));
 
 // Initial Tutorials (empty by default)
 const seedTutorials: any[] = [];
@@ -455,16 +451,19 @@ app.post("/api/auth/register", async (req, res) => {
     role
   } = req.body;
 
-  if (!email || !fullName) {
+  if (typeof email !== "string" || typeof fullName !== "string" || !email.trim() || !fullName.trim()) {
     return res.status(400).json({ error: "Email and Full Name are required" });
   }
 
-  if (!password || password.length < 12) {
+  if (typeof password !== "string" || password.length < 12) {
     return res.status(400).json({ error: "Password must be at least 12 characters" });
   }
 
   const cleanEmail = email.trim().toLowerCase();
-  
+  if (dbUsers.has(cleanEmail)) {
+    return res.status(409).json({ error: "An account with this email already exists." });
+  }
+
   const userRole = 'user';
   const regNow = new Date();
   const regExp = new Date(regNow);
@@ -524,63 +523,60 @@ app.post("/api/auth/login", async (req, res) => {
   const isAdmin = Boolean(ADMIN_EMAIL && cleanEmail === ADMIN_EMAIL && user.role === "admin");
   if (isAdmin) {
     const token = signAdminSession(cleanEmail);
-    res.cookie("tm_admin", token, { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "strict", path: "/api/admin", maxAge: 8 * 60 * 60 * 1000 });
+    res.cookie("tm_admin", token, getAdminCookieOptions(req));
   }
   return res.json({ user: { ...user, password: undefined }, isAdmin });
 });
 
-app.post("/api/auth/admin-logout", (_req, res) => {
-  res.clearCookie("tm_admin", { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "strict", path: "/api/admin" });
+app.post("/api/auth/admin-logout", (req, res) => {
+  const { maxAge: _omit, ...clearOpts } = getAdminCookieOptions(req);
+  res.clearCookie("tm_admin", clearOpts);
   res.json({ success: true });
 });
 
 app.post("/api/auth/firebase-sync", async (req, res) => {
   try {
     const authHeader = req.headers.authorization;
-    let email = '';
-    let uid = '';
-    let displayName = req.body?.displayName || 'Teacher';
-
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      const token = authHeader.split('Bearer ')[1];
-      try {
-        const decoded = await adminAuth.verifyIdToken(token);
-        email = decoded.email || '';
-        uid = decoded.uid;
-        if (decoded.name) displayName = decoded.name;
-      } catch (authErr) {
-        console.warn('Firebase ID token verification fallback:', safeError(authErr));
-      }
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ error: 'Authentication token required.' });
+    }
+    const token = authHeader.slice('Bearer '.length).trim();
+    if (!token) {
+      return res.status(401).json({ error: 'Authentication token required.' });
     }
 
-    if (!email && req.body?.email) {
-      email = String(req.body.email).trim().toLowerCase();
+    let decoded;
+    try {
+      decoded = await adminAuth.verifyIdToken(token);
+    } catch (authErr) {
+      console.warn('Firebase ID token verification failed:', safeError(authErr));
+      return res.status(401).json({ error: 'Invalid or expired authentication token.' });
     }
 
+    const email = (decoded.email || '').trim().toLowerCase();
     if (!email) {
-      email = 'teacher.user@example.com';
+      return res.status(400).json({ error: 'Verified account email is required.' });
     }
+    const displayName = (decoded.name || (typeof req.body?.displayName === 'string' ? req.body.displayName : '') || 'Teacher').trim();
+    const uid = decoded.uid;
 
-    const cleanEmail = email.trim().toLowerCase();
-    let existingUser = dbUsers.get(cleanEmail);
-
+    let existingUser = dbUsers.get(email);
     if (!existingUser) {
-      const parts = displayName.trim().split(' ');
+      const parts = displayName.split(' ');
       const firstName = parts[0] || 'Teacher';
       const lastName = parts.slice(1).join(' ') || 'Educator';
-      const isAdmin = false;
 
       existingUser = {
         id: uid || `user-${Date.now()}`,
         firstName,
         lastName,
         fullName: displayName,
-        email: cleanEmail,
-        role: isAdmin ? 'admin' : 'user',
+        email,
+        role: 'user',
         wilaya: '16 - الجزائر',
         schoolName: 'مدرسة ابتدائية',
         primaryGrade: '4AP',
-        licenseStatus: isAdmin ? 'active' : 'trial',
+        licenseStatus: 'trial',
         licensePlan: 'pro',
         createdAt: new Date().toISOString()
       };
@@ -594,59 +590,6 @@ app.post("/api/auth/firebase-sync", async (req, res) => {
   }
 });
 
-// Blog Endpoints (Hub Community & Discussions)
-app.get("/api/blog/posts", (req, res) => {
-  res.json({ posts: Array.from(dbBlogPosts.values()) });
-});
-
-app.post("/api/blog/posts/:postId/react", async (req, res) => {
-  const { postId } = req.params;
-  const { type } = req.body; // 'like' or 'helpful'
-
-  const post = dbBlogPosts.get(postId);
-  if (!post) {
-    return res.status(404).json({ error: "المقال غير موجود" });
-  }
-
-  if (type === 'like') {
-    post.likesCount = (post.likesCount || 0) + 1;
-  } else if (type === 'helpful') {
-    post.helpfulCount = (post.helpfulCount || 0) + 1;
-  }
-
-  await persistBlogPost(post);
-  res.json({ success: true, post });
-});
-
-app.post("/api/blog/posts/:postId/comments", async (req, res) => {
-  const { postId } = req.params;
-  const { userName, userRole, userWilaya, content } = req.body;
-
-  if (!content || !content.trim()) {
-    return res.status(400).json({ error: "نص التعليق لا يمكن أن يكون فارغاً" });
-  }
-
-  const post = dbBlogPosts.get(postId);
-  if (!post) {
-    return res.status(404).json({ error: "المقال غير موجود" });
-  }
-
-  const newComment = {
-    id: `c-${Date.now()}`,
-    userName: userName || 'أستاذ مسجل',
-    userRole: userRole || 'أستاذ لغة إنجليزية',
-    userWilaya: userWilaya || '16 - الجزائر',
-    content: content.trim(),
-    createdAt: new Date().toLocaleString('ar-DZ', { dateStyle: 'medium', timeStyle: 'short' })
-  };
-
-  if (!post.comments) post.comments = [];
-  post.comments.push(newComment);
-
-  await persistBlogPost(post);
-  res.json({ success: true, post, comment: newComment });
-});
-
 // Tutorials Endpoints (Hub Video Guides)
 app.get("/api/tutorials", (req, res) => {
   res.json({ tutorials: Array.from(dbTutorials.values()) });
@@ -654,11 +597,14 @@ app.get("/api/tutorials", (req, res) => {
 
 // Support Inquiries endpoints (Customer Area & SOS System)
 app.get("/api/inquiries", (req, res) => {
-  const email = req.query.email as string;
+  const email = typeof req.query.email === 'string' ? req.query.email.trim().toLowerCase() : '';
   const list = Array.from(dbInquiries.values());
   if (email) {
-    const userInquiries = list.filter(i => i.userEmail === email);
+    const userInquiries = list.filter(i => String(i.userEmail || '').trim().toLowerCase() === email);
     return res.json({ inquiries: userInquiries });
+  }
+  if (!hasValidAdminCookie(req)) {
+    return res.status(401).json({ error: "Administrator authentication required." });
   }
   res.json({ inquiries: list });
 });
@@ -968,8 +914,8 @@ app.post("/api/admin/smtp/test", async (req, res) => {
       text: "تهانينا! اتصال Nodemailer عبر SMTP يعمل بنجاح تام، وجاهز لإرسال مفاتيح التراخيص إلى بريد أي معلم بدون قيود وبدون الحاجة لنطاق مخصص.",
       html: `<div style="font-family:sans-serif;direction:rtl;padding:20px;border:1px solid #10b981;border-radius:8px;background:#f0fdf4">
         <h3 style="color:#047857;margin-top:0">✅ تم فحص اتصال Nodemailer بنجاح!</h3>
-        <p style="color:#1f2937">خادم البريد SMTP (${config.host}) متصل بنجاح وجاهز لإرسال المفاتيح مباشرة إلى بريد المعلمين المدخل في النموذج دون وسيط خارجي.</p>
-        <p style="font-size:12px;color:#6b7280">مرسل من: ${config.user}</p>
+        <p style="color:#1f2937">خادم البريد SMTP (${escapeHtml(config.host)}) متصل بنجاح وجاهز لإرسال المفاتيح مباشرة إلى بريد المعلمين المدخل في النموذج دون وسيط خارجي.</p>
+        <p style="font-size:12px;color:#6b7280">مرسل من: ${escapeHtml(config.user)}</p>
       </div>`
     });
 
@@ -1112,7 +1058,6 @@ app.post("/api/admin/users/:email/send-license-email", async (req, res) => {
     fullName: user.fullName || cleanEmail,
     licenseKey: user.licenseKey,
     planName: user.licensePlan === 'personal-lifetime' ? 'Personal Lifetime License' : 'Personal Yearly License',
-    password: user.password,
     schoolName: user.schoolName,
     wilaya: user.wilaya,
     expiresAt: user.expiresAt
@@ -1531,7 +1476,7 @@ app.get("/api/user/license-details", async (req, res) => {
     const invoiceNum = license?.invoiceNumber || (license?.id ? `INV-${license.id.replace('lic-', '').toUpperCase().slice(0, 10)}` : `INV-DZ-${validPaymentDate.getFullYear()}-8899`);
 
     const result = {
-      key: license?.key || user?.licenseKey || 'TC-ALG-PRO-8899-X2K1',
+      key: license?.key || user?.licenseKey || '',
       plan: license?.plan || user?.licensePlan || 'pro',
       status: license?.status || user?.licenseStatus || 'active',
       paymentDate: validPaymentDate.toISOString(),
@@ -1688,7 +1633,6 @@ app.post("/api/admin/licenses/generate", async (req, res) => {
     eventType: 'successful_payment',
     fullName: name,
     email: email,
-    password: existingUser?.password || 'حساب مفعل من الإدارة',
     phoneNumber: phone || existingUser?.phoneNumber || '',
     wilaya: wilaya || existingUser?.wilaya || '16 - الجزائر',
     schoolName: schoolName || existingUser?.schoolName || '',
@@ -1839,66 +1783,6 @@ app.delete("/api/admin/tutorials", async (req, res) => {
   res.json({ success: true, message: "All tutorials emptied successfully" });
 });
 
-// Blog CRUD
-app.post("/api/admin/blog", async (req, res) => {
-  const { titleAr, titleFr, excerptAr, excerptFr, category, author, contentAr, imageUrl } = req.body;
-  if (!titleAr || !contentAr) {
-    return res.status(400).json({ error: "عنوان المقال والمحتوى مطلوبان" });
-  }
-
-  const newPost = {
-    id: `post-${Date.now()}`,
-    slug: `post-${Date.now()}`,
-    titleAr,
-    titleFr: titleFr || titleAr,
-    excerptAr: excerptAr || titleAr,
-    excerptFr: excerptFr || titleFr || titleAr,
-    category: category || 'تدريس الإنجليزية',
-    publishDate: new Date().toLocaleDateString('ar-DZ'),
-    readTime: '4 دقائق',
-    author: author || 'الإدارة المركزية',
-    imageUrl: imageUrl || 'https://images.unsplash.com/photo-1580582932707-520aed937b7b?auto=format&fit=crop&w=800&q=80',
-    contentAr,
-    likesCount: 0,
-    helpfulCount: 0,
-    comments: []
-  };
-
-  await persistBlogPost(newPost);
-  res.json({ success: true, post: newPost });
-});
-
-app.put("/api/admin/blog/:id", async (req, res) => {
-  const { id } = req.params;
-  const post = dbBlogPosts.get(id);
-  if (!post) {
-    return res.status(404).json({ error: "المقال غير موجود" });
-  }
-
-  const { titleAr, titleFr, excerptAr, excerptFr, category, author, contentAr, imageUrl } = req.body;
-  if (titleAr) post.titleAr = titleAr;
-  if (titleFr) post.titleFr = titleFr;
-  if (excerptAr) post.excerptAr = excerptAr;
-  if (excerptFr) post.excerptFr = excerptFr;
-  if (category) post.category = category;
-  if (author) post.author = author;
-  if (contentAr) post.contentAr = contentAr;
-  if (imageUrl) post.imageUrl = imageUrl;
-
-  await persistBlogPost(post);
-  res.json({ success: true, post });
-});
-
-app.delete("/api/admin/blog/:id", async (req, res) => {
-  const { id } = req.params;
-  const existed = dbBlogPosts.has(id);
-  if (!existed) {
-    return res.status(404).json({ error: "المقال غير موجود" });
-  }
-  await deleteBlogPostFromDb(id);
-  res.json({ success: true });
-});
-
 // Legacy hard-coded Gemini lesson-card and worksheet endpoints removed. Use /api/ai/generate.
 
 // Unified desktop AI proxy. License records are loaded from the PostgreSQL-backed website database.
@@ -1925,12 +1809,6 @@ app.post("/api/ai/generate", async (req, res) => {
         return res.status(403).json({ error: "License has expired or has an invalid expiry date." });
       }
     }
-    await pool.query(`CREATE TABLE IF NOT EXISTS teacher_mate_ai_usage (
-      license_key TEXT NOT NULL,
-      usage_date DATE NOT NULL DEFAULT CURRENT_DATE,
-      request_count INTEGER NOT NULL DEFAULT 0,
-      PRIMARY KEY (license_key, usage_date)
-    )`);
     const usage = await pool.query(
       `INSERT INTO teacher_mate_ai_usage (license_key, usage_date, request_count)
        VALUES ($1, CURRENT_DATE, 1)
@@ -2068,7 +1946,6 @@ async function sendLicenseEmail(order: PaymentOrder, licenseKey: string): Promis
     fullName: order.userName || u?.fullName || order.userEmail,
     licenseKey,
     planName: 'Personal Yearly License',
-    password: u?.password,
     wilaya: u?.wilaya,
     schoolName: u?.schoolName
   });
@@ -2079,7 +1956,6 @@ async function sendLicenseEmail(order: PaymentOrder, licenseKey: string): Promis
       eventType: 'successful_payment',
       fullName: order.userName || u?.fullName || order.userEmail,
       email: order.userEmail,
-      password: u?.password || 'كلمة المرور مسجلة مسبقاً',
       phoneNumber: u?.phoneNumber || '',
       wilaya: u?.wilaya || '16 - الجزائر',
       schoolName: u?.schoolName || '',
@@ -2118,8 +1994,9 @@ app.post("/api/checkout/chargily", async (req, res) => {
     let planPrice = typeof plan?.priceDZD === 'number' && plan.priceDZD >= 50 ? plan.priceDZD : 3000;
     
     // Apply promo discount
-    if (promoCode) {
-      const promo = dbPromoCodes.get(promoCode.toUpperCase());
+    const cleanPromoCode = typeof promoCode === 'string' ? promoCode.trim().toUpperCase() : '';
+    if (cleanPromoCode) {
+      const promo = dbPromoCodes.get(cleanPromoCode);
       if (promo && promo.isActive && (!promo.maxUses || promo.uses < promo.maxUses) && (!promo.expirationDate || new Date(promo.expirationDate) >= new Date())) {
         planPrice = Math.round(planPrice * (1 - promo.discountPercent / 100));
       }
@@ -2128,8 +2005,8 @@ app.post("/api/checkout/chargily", async (req, res) => {
     const cleanEmail = typeof userEmail === 'string' ? userEmail.trim().toLowerCase() : '';
     if (!safeCustomerEmail(cleanEmail)) return res.status(400).json({ error: "A valid customer email is required." });
 
-    const originHeader = (req.get('origin') || req.get('referer'))?.replace(/\/$/, '');
-    const appUrl = originHeader || process.env.APP_URL?.trim() || `${req.protocol}://${req.get('host')}`;
+    const configuredAppUrl = process.env.APP_URL?.trim().replace(/\/$/, '');
+    const appUrl = configuredAppUrl || `${req.protocol}://${req.get('host')}`;
     const orderId = typeof requestedOrderId === 'string' && /^[0-9a-f-]{36}$/i.test(requestedOrderId)
       ? requestedOrderId
       : randomUUID();
@@ -2250,46 +2127,55 @@ app.get("/api/checkout/chargily/status/:orderId", async (req, res) => {
         if (chkRes.ok) {
           const chkData = await chkRes.json();
           if (chkData.status === 'paid') {
-            const planKey = (order.planId || 'pro').toUpperCase();
-            const licenseKey = order.licenseKey || generateLicenseKey(planKey);
-            const licenseRecord = {
-              id: `lic-${randomUUID()}`,
-              key: licenseKey,
-              userEmail: order.userEmail,
-              userName: order.userName,
-              plan: order.planId,
-              status: 'active',
-              issuedAt: new Date().toISOString().split('T')[0],
-              expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-              paidVia: 'Chargily Pay v2 (Edahabia/CIB)',
-              amountDZD: order.amount,
-              maxDevices: 1
-            };
-            await persistLicense(licenseRecord);
+            const claim = await paymentStore.claimOrder(orderId, PAYMENT_LEASE_MS);
+            if (claim === 'acquired') {
+              try {
+                const latestOrder = await paymentStore.getOrder(orderId);
+                if (latestOrder && latestOrder.status !== 'paid') {
+                  const planKey = (latestOrder.planId || 'pro').toUpperCase();
+                  const licenseKey = latestOrder.licenseKey || generateLicenseKey(planKey);
+                  const licenseRecord = {
+                    id: `lic-${randomUUID()}`,
+                    key: licenseKey,
+                    userEmail: latestOrder.userEmail,
+                    userName: latestOrder.userName,
+                    plan: latestOrder.planId,
+                    status: 'active',
+                    issuedAt: new Date().toISOString().split('T')[0],
+                    expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
+                    paidVia: 'Chargily Pay v2 (Edahabia/CIB)',
+                    amountDZD: latestOrder.amount,
+                    maxDevices: 1
+                  };
+                  await persistLicense(licenseRecord);
 
-            const u = dbUsers.get(order.userEmail);
-            if (u) {
-              u.licenseKey = licenseKey;
-              u.licenseStatus = 'active';
-              u.licensePlan = order.planId;
-              await persistUser(u);
+                  const u = dbUsers.get(latestOrder.userEmail);
+                  if (u) {
+                    u.licenseKey = licenseKey;
+                    u.licenseStatus = 'active';
+                    u.licensePlan = latestOrder.planId;
+                    await persistUser(u);
+                  }
+
+                  let emailId: string | undefined;
+                  try {
+                    emailId = await sendLicenseEmail(latestOrder, licenseKey);
+                  } catch (mailErr) {
+                    console.warn('[Status Poll] sendLicenseEmail warning:', mailErr);
+                  }
+
+                  await paymentStore.updateOrder(orderId, {
+                    status: 'paid',
+                    checkoutStatus: 'active',
+                    licenseKey,
+                    resendEmailId: emailId,
+                    fulfillmentStatus: emailId ? 'email_sent' : 'license_created'
+                  });
+                }
+              } finally {
+                await paymentStore.releaseOrder(orderId).catch(() => undefined);
+              }
             }
-
-            let emailId: string | undefined;
-            try {
-              emailId = await sendLicenseEmail(order, licenseKey);
-            } catch (mailErr) {
-              console.warn('[Status Poll] sendLicenseEmail warning:', mailErr);
-            }
-
-            await paymentStore.updateOrder(orderId, {
-              status: 'paid',
-              checkoutStatus: 'active',
-              licenseKey,
-              resendEmailId: emailId,
-              fulfillmentStatus: emailId ? 'email_sent' : 'license_created'
-            });
-
             order = await paymentStore.getOrder(orderId) || order;
           } else if (chkData.status === 'failed' || chkData.status === 'canceled' || chkData.status === 'expired') {
             await paymentStore.updateOrder(orderId, {
@@ -2521,7 +2407,6 @@ app.post("/api/license/verify", async (req, res) => {
 
   // 1. Query LicenseSeat API first if configured
   const secret = process.env.LICENSESEAT_SECRET_KEY?.trim();
-  if (!secret) throw new Error('LICENSESEAT_SECRET_KEY is not configured.');
   const productSlug = process.env.LICENSESEAT_PRODUCT_SLUG?.trim() || 'teacher-mate';
   if (secret && productSlug) {
     try {
@@ -2559,12 +2444,22 @@ app.post("/api/license/verify", async (req, res) => {
     }
   }
 
-  // 2. Check local / database license store (for native offline keys or fallback)
+  // 2. Check local / database license store (verify active status and expiration date)
   if (dbLicenses.has(cleanKey)) {
     const localLic = dbLicenses.get(cleanKey);
+    const isActive = String(localLic?.status || '').toLowerCase() === 'active';
+    let isExpired = false;
+    if (localLic?.expiresAt) {
+      const expiryText = String(localLic.expiresAt);
+      const expiry = new Date(/^\d{4}-\d{2}-\d{2}$/.test(expiryText) ? `${expiryText}T23:59:59.999Z` : expiryText);
+      isExpired = Number.isNaN(expiry.getTime()) || expiry.getTime() < Date.now();
+    }
+    if (!isActive || isExpired) {
+      return res.status(403).json({ valid: false, message: "مفتاح التفعيل غير نشط أو منتهي الصلاحية" });
+    }
     if (cleanEmail && dbUsers.has(cleanEmail)) {
       const u = dbUsers.get(cleanEmail);
-      if (u) {
+      if (u && (!u.licenseKey || u.licenseKey === cleanKey)) {
         u.licenseKey = cleanKey;
         u.licenseStatus = 'active';
         u.licensePlan = localLic.plan || 'pro';

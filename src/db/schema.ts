@@ -1,4 +1,4 @@
-import { pgTable, serial, text, integer, timestamp, uuid, jsonb, bigint, boolean } from 'drizzle-orm/pg-core';
+import { pgTable, serial, text, integer, timestamp, uuid, jsonb, bigint, boolean, date, primaryKey } from 'drizzle-orm/pg-core';
 
 // Users table with uid and email as unique identifiers
 export const users = pgTable('users', {
@@ -177,3 +177,14 @@ export const appDownloadSettings = pgTable('app_download_settings', {
   notesEn: text('notes_en'),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow(),
 });
+
+// Per-license daily AI proxy usage tracking
+export const teacherMateAiUsage = pgTable(
+  'teacher_mate_ai_usage',
+  {
+    licenseKey: text('license_key').notNull(),
+    usageDate: date('usage_date').notNull().defaultNow(),
+    requestCount: integer('request_count').notNull().default(0),
+  },
+  (table) => [primaryKey({ columns: [table.licenseKey, table.usageDate] })]
+);

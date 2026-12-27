@@ -59,7 +59,7 @@ import {
   ResponsiveContainer,
   Legend
 } from 'recharts';
-import { UserProfile, SupportInquiry, LicenseRecord, BlogPost, TutorialVideo, PricingSettings, DownloadSettings } from '../types';
+import { UserProfile, SupportInquiry, LicenseRecord, TutorialVideo, PricingSettings, DownloadSettings } from '../types';
 import { ALGERIAN_WILAYAS } from '../data/syllabus';
 import { Language } from './Navbar';
 
@@ -70,7 +70,7 @@ interface AdminDashboardProps {
   onExitToSite?: () => void;
 }
 
-type AdminTab = 'overview' | 'accounts' | 'sales' | 'pricing' | 'promos' | 'downloads' | 'tutorials' | 'enquiries' | 'blog' | 'smtp';
+type AdminTab = 'overview' | 'accounts' | 'sales' | 'pricing' | 'promos' | 'downloads' | 'tutorials' | 'enquiries' | 'smtp';
 
 const DEFAULT_PRICING: PricingSettings = {
   currencyDZD: 'DZD (Algerian Dinar)',
@@ -209,12 +209,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
   const [shutDownAfterReply, setShutDownAfterReply] = useState<boolean>(false);
   const [inquiryFeedback, setInquiryFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
-  // Blog state
-  const [postsList, setPostsList] = useState<BlogPost[]>([]);
-  const [searchPosts, setSearchPosts] = useState<string>('');
-  const [isAddPostOpen, setIsAddPostOpen] = useState<boolean>(false);
-  const [editingPost, setEditingPost] = useState<BlogPost | null>(null);
-
   // New item modal form states
   const [newUserForm, setNewUserForm] = useState({
     fullName: '',
@@ -262,8 +256,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
     port: 587,
     secure: false,
     user: 'teachermatehelp@gmail.com',
-    pass: 'hicl yeie vooq jwxn',
-    hasPassword: true,
+    pass: '',
+    hasPassword: false,
     fromName: 'رفيق المعلم الجزائري - Teacher Mate DZ',
     fromEmail: 'teachermatehelp@gmail.com'
   });
@@ -285,15 +279,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
   const [isDeletingTutorial, setIsDeletingTutorial] = useState<boolean>(false);
   const [inlineDeletingId, setInlineDeletingId] = useState<string | null>(null);
   const [tutorialFeedback, setTutorialFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-
-  const [newBlogPostForm, setNewBlogPostForm] = useState({
-    titleAr: '',
-    excerptAr: '',
-    category: 'Pedagogical Guidelines',
-    author: 'Pedagogical Inspector M. Amari',
-    imageUrl: 'https://images.unsplash.com/photo-1580582932707-520aed937b7b?auto=format&fit=crop&w=800&q=80',
-    contentAr: ''
-  });
 
   const [issueLicenseForm, setIssueLicenseForm] = useState({
     userEmail: '',
@@ -321,7 +306,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
     fetchSales();
     fetchTutorials();
     fetchInquiries();
-    fetchBlogPosts();
     fetchPricingSettings();
     fetchPromos();
     fetchDownloadSettings();
@@ -556,22 +540,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
     }
   };
 
-  const fetchBlogPosts = async () => {
-    try {
-      const res = await fetch('/api/blog/posts');
-      if (res.ok) {
-        const data = await res.json();
-        setPostsList(data.posts || []);
-      }
-    } catch (e) {
-      console.error(e);
-    }
-  };
-
   // Accounts Handlers
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
     setCreateUserError(null);
+    if (!newUserForm.password || newUserForm.password.length < 12) {
+      setCreateUserError('Password must be at least 12 characters long.');
+      return;
+    }
     setIsCreatingUser(true);
     try {
       const res = await fetch('/api/admin/users', {
@@ -931,7 +907,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
           ...data,
           user: data.user || 'teachermatehelp@gmail.com',
           fromEmail: data.fromEmail || 'teachermatehelp@gmail.com',
-          pass: prev.pass || 'hicl yeie vooq jwxn'
+          pass: ''
         }));
       }
     } catch (e) {
@@ -1376,38 +1352,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
     }
   };
 
-  // Blog Handlers
-  const handleCreateBlogPost = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      const res = await fetch('/api/admin/blog/posts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(newBlogPostForm)
-      });
-      if (res.ok) {
-        setIsAddPostOpen(false);
-        fetchBlogPosts();
-      }
-    } catch (err) {
-      console.error(err);
-    }
-  };
-
-  const handleDeleteBlogPost = async (id: string) => {
-    if (!confirm('Are you sure you want to delete this article?')) return;
-    try {
-      const res = await fetch(`/api/admin/blog/posts/${encodeURIComponent(id)}`, {
-        method: 'DELETE'
-      });
-      if (res.ok) {
-        fetchBlogPosts();
-      }
-    } catch (err) {
-      console.error(err);
-    }
-  };
-
   // Filtered lists
   const filteredUsers = usersList.filter(u => {
     const matchesSearch =
@@ -1442,11 +1386,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
     const cat = (t.category || '').toLowerCase();
     return titleAr.includes(q) || titleFr.includes(q) || desc.includes(q) || cat.includes(q);
   });
-
-  const filteredPosts = postsList.filter(p =>
-    p.titleAr.toLowerCase().includes(searchPosts.toLowerCase()) ||
-    p.category.toLowerCase().includes(searchPosts.toLowerCase())
-  );
 
   const currentPricing = pricingSettings || DEFAULT_PRICING;
 
@@ -1653,18 +1592,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
                 {stats.sosInquiriesCount} SOS
               </span>
             )}
-          </button>
-
-          <button
-            onClick={() => setActiveTab('blog')}
-            className={`px-4 py-2.5 rounded-xl transition-all flex items-center gap-2 whitespace-nowrap ${
-              activeTab === 'blog'
-                ? 'bg-[#0D9488] text-white shadow-md shadow-teal-500/20'
-                : 'text-slate-400 hover:text-white hover:bg-slate-800'
-            }`}
-          >
-            <FileText className="w-4 h-4" />
-            <span>Articles & Blog</span>
           </button>
 
           <button
@@ -3973,70 +3900,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
           </div>
         )}
 
-        {/* TAB 6: BLOG & CONTENT */}
-        {activeTab === 'blog' && (
-          <div className="space-y-4 animate-fadeIn">
-            
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-slate-800/80 border border-slate-700/80 rounded-2xl p-4">
-              <div className="relative w-full sm:w-80">
-                <Search className="w-4 h-4 text-slate-400 absolute top-3 left-3" />
-                <input
-                  type="text"
-                  value={searchPosts}
-                  onChange={(e) => setSearchPosts(e.target.value)}
-                  placeholder="Search blog articles..."
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl pl-9 pr-3 py-2 text-xs text-white focus:outline-none focus:border-teal-500"
-                />
-              </div>
-
-              <button
-                onClick={() => setIsAddPostOpen(true)}
-                className="w-full sm:w-auto px-4 py-2.5 bg-[#0D9488] hover:bg-teal-700 text-white font-extrabold text-xs rounded-xl shadow-md transition-all flex items-center justify-center gap-2"
-              >
-                <Plus className="w-4 h-4" />
-                <span>Create New Blog Article</span>
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {filteredPosts.map((post) => (
-                <div key={post.id} className="bg-slate-800/80 border border-slate-700/80 rounded-2xl overflow-hidden p-4 space-y-3 flex flex-col justify-between">
-                  <div className="space-y-3">
-                    <img src={post.imageUrl} alt={post.titleAr} className="w-full h-36 object-cover rounded-xl bg-slate-950" />
-                    
-                    <div className="flex items-center gap-2">
-                      <span className="px-2 py-0.5 bg-teal-500/10 text-teal-400 border border-teal-500/30 text-[10px] font-extrabold rounded">
-                        {post.category}
-                      </span>
-                      <span className="text-[10px] text-slate-400">{post.publishDate}</span>
-                    </div>
-
-                    <h4 className="font-extrabold text-white text-xs line-clamp-2 leading-relaxed">
-                      {post.titleAr}
-                    </h4>
-
-                    <p className="text-[11px] text-slate-400 line-clamp-2">
-                      {post.excerptAr}
-                    </p>
-                  </div>
-
-                  <div className="flex items-center justify-between pt-2 border-t border-slate-700/60 text-[11px]">
-                    <span className="text-slate-400 font-medium">{post.author}</span>
-                    
-                    <button
-                      onClick={() => handleDeleteBlogPost(post.id)}
-                      className="p-1.5 bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 rounded-lg transition-colors"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-
-          </div>
-        )}
-
         {/* TAB 7: EMAIL & SMTP SETTINGS (NODEMAILER) */}
         {activeTab === 'smtp' && (
           <div className="space-y-6 animate-fadeIn">
@@ -4334,15 +4197,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
               <div>
                 <label className="block text-slate-400 font-bold mb-1">Password (Account Login Access)</label>
                 <input
-                  type="text"
+                  type="password"
                   required
+                  minLength={12}
                   value={newUserForm.password}
                   onChange={(e) => setNewUserForm({ ...newUserForm, password: e.target.value })}
                   className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-white font-mono focus:outline-none focus:border-teal-500"
-                  placeholder="Set account password (e.g. teacher2026)"
+                  placeholder="At least 12 characters"
                 />
                 <p className="text-[10px] text-slate-500 mt-1">
-                  Provide this password to the teacher so they can log in to their account.
+                  Minimum 12 characters. Share this initial password securely with the teacher.
                 </p>
               </div>
 
@@ -4778,70 +4642,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
                   className="w-full py-3 bg-[#0D9488] hover:bg-teal-700 text-white font-extrabold text-xs rounded-xl transition-all shadow-md"
                 >
                   Publish Video Tutorial
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL: ADD BLOG POST */}
-      {isAddPostOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-lg w-full p-6 space-y-4 text-slate-200 shadow-2xl relative my-8">
-            <button
-              onClick={() => setIsAddPostOpen(false)}
-              className="absolute top-4 right-4 p-1.5 rounded-full bg-slate-800 text-slate-400 hover:text-white"
-            >
-              <X className="w-4 h-4" />
-            </button>
-
-            <h3 className="text-lg font-extrabold text-white flex items-center gap-2">
-              <FileText className="w-5 h-5 text-teal-400" />
-              <span>Create Pedagogical Article</span>
-            </h3>
-
-            <form onSubmit={handleCreateBlogPost} className="space-y-3 text-xs">
-              <div>
-                <label className="block text-slate-400 font-bold mb-1">Article Title</label>
-                <input
-                  type="text"
-                  required
-                  value={newBlogPostForm.titleAr}
-                  onChange={(e) => setNewBlogPostForm({ ...newBlogPostForm, titleAr: e.target.value })}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-white focus:outline-none focus:border-teal-500"
-                  placeholder="Primary English Pedagogical Guide 2026"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-400 font-bold mb-1">Author Name</label>
-                <input
-                  type="text"
-                  value={newBlogPostForm.author}
-                  onChange={(e) => setNewBlogPostForm({ ...newBlogPostForm, author: e.target.value })}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-white focus:outline-none focus:border-teal-500"
-                />
-              </div>
-
-              <div>
-                <label className="block text-slate-400 font-bold mb-1">Content Body</label>
-                <textarea
-                  rows={5}
-                  required
-                  value={newBlogPostForm.contentAr}
-                  onChange={(e) => setNewBlogPostForm({ ...newBlogPostForm, contentAr: e.target.value })}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-white focus:outline-none focus:border-teal-500"
-                  placeholder="Write article details..."
-                />
-              </div>
-
-              <div className="pt-2">
-                <button
-                  type="submit"
-                  className="w-full py-3 bg-[#0D9488] hover:bg-teal-700 text-white font-extrabold text-xs rounded-xl transition-all shadow-md"
-                >
-                  Publish Article
                 </button>
               </div>
             </form>
