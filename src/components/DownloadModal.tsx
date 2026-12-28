@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { X, Download, Laptop, Monitor, ExternalLink, Sparkles } from 'lucide-react';
+import { X, Download, Monitor, Sparkles } from 'lucide-react';
 import { Language } from './Navbar';
 import { DownloadSettings } from '../types';
 
@@ -11,8 +11,8 @@ interface DownloadModalProps {
 }
 
 const DEFAULT_LINKS: DownloadSettings = {
-  windowsUrl: 'https://github.com/TeacherCompanion/releases/download/v2.4/TeacherCompanion_v2.4_Setup.exe',
-  macUrl: 'https://github.com/TeacherCompanion/releases/download/v2.4/TeacherCompanion_v2.4_macOS.dmg',
+  windowsUrl: '',
+  macUrl: '',
   version: '2.4.0-DZ',
   releaseDate: '2026-09-01',
   notesAr: 'الإصدار الرسمي المعتمد لأساتذة التعليم الابتدائي الجزائري',
@@ -36,12 +36,17 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
           throw new Error('Failed to load links');
         })
         .then(data => {
-          if (data && (data.windowsUrl || data.macUrl)) {
-            setDownloadSettings(prev => ({ ...prev, ...data }));
+          if (data && typeof data === 'object') {
+            setDownloadSettings(prev => ({
+              ...prev,
+              ...data,
+              windowsUrl: typeof data.windowsUrl === 'string' ? data.windowsUrl.trim() : '',
+              macUrl: ''
+            }));
           }
         })
         .catch(err => {
-          console.warn('Using default download links:', err);
+          console.warn('Could not load download links:', err);
         })
         .finally(() => {
           setIsLoading(false);
@@ -51,23 +56,21 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleDownload = (platform: 'windows' | 'mac') => {
-    const targetUrl = platform === 'windows' ? downloadSettings.windowsUrl : downloadSettings.macUrl;
-    if (!targetUrl) return;
+  const windowsUrl = (downloadSettings.windowsUrl || '').trim();
 
-    // Open download link in new tab or direct download
+  const handleDownloadWindows = () => {
+    if (!windowsUrl) return;
     try {
       const link = document.createElement('a');
-      link.href = targetUrl;
+      link.href = windowsUrl;
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
-      const filename = platform === 'windows' ? `TeacherCompanion_${downloadSettings.version}_Setup.exe` : `TeacherCompanion_${downloadSettings.version}_macOS.dmg`;
-      link.setAttribute('download', filename);
+      link.setAttribute('download', `TeacherCompanion_${downloadSettings.version}_Setup.exe`);
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
     } catch {
-      window.open(targetUrl, '_blank', 'noopener,noreferrer');
+      window.open(windowsUrl, '_blank', 'noopener,noreferrer');
     }
   };
 
@@ -103,15 +106,13 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
           </div>
           <p className="text-xs text-slate-500">
             {lang === 'ar'
-              ? 'اختر نظام التشغيل لتحميل النسخة المتوافقة مع جهازك'
-              : 'Select your operating system to download the desktop installer'}
+              ? 'نسخة سطح المكتب المتوافقة مع نظام Windows'
+              : 'Download the desktop installer for Windows'}
           </p>
         </div>
 
-        {/* 2 Supported OS Platforms: Windows & Mac OS */}
+        {/* Supported OS Platform: Windows Only */}
         <div className="space-y-3.5">
-          
-          {/* Windows Option */}
           <div className="p-4 bg-[#F8FAFC] rounded-xl border border-teal-300 hover:border-[#0D9488] transition-all shadow-sm flex items-center justify-between gap-4 group">
             <div className="flex items-center gap-3.5">
               <div className="p-3 rounded-xl bg-teal-500 text-white shadow-sm shadow-teal-500/30">
@@ -126,36 +127,18 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
               </div>
             </div>
             <button
-              onClick={() => handleDownload('windows')}
-              disabled={isLoading}
-              className="px-4 py-2.5 bg-[#0D9488] hover:bg-teal-700 text-white font-extrabold text-xs rounded-lg shadow-sm flex items-center gap-1.5 transition-all hover:scale-[1.02] active:scale-[0.98]"
+              onClick={handleDownloadWindows}
+              disabled={isLoading || !windowsUrl}
+              className="px-4 py-2.5 bg-[#0D9488] hover:bg-teal-700 disabled:bg-slate-300 disabled:text-slate-600 disabled:cursor-not-allowed text-white font-extrabold text-xs rounded-lg shadow-sm flex items-center gap-1.5 transition-all hover:scale-[1.02] active:scale-[0.98] disabled:hover:scale-100"
             >
               <Download className="w-4 h-4" />
-              <span>{lang === 'ar' ? 'تحميل الآن' : 'Download'}</span>
+              <span>
+                {!windowsUrl
+                  ? (lang === 'ar' ? 'غير متاح حالياً' : 'Unavailable')
+                  : (lang === 'ar' ? 'تحميل الآن' : 'Download')}
+              </span>
             </button>
           </div>
-
-          {/* Mac OS Option */}
-          <div className="p-4 bg-[#F8FAFC] rounded-xl border border-slate-200 hover:border-[#1E3A8A] transition-all shadow-sm flex items-center justify-between gap-4 group">
-            <div className="flex items-center gap-3.5">
-              <div className="p-3 rounded-xl bg-[#1E3A8A] text-white shadow-sm shadow-blue-900/30">
-                <Laptop className="w-6 h-6" />
-              </div>
-              <div>
-                <h4 className="text-sm font-extrabold text-[#1E3A8A]">macOS (.dmg)</h4>
-                <p className="text-[11px] text-slate-500">Apple Silicon (M1/M2/M3) & Intel</p>
-              </div>
-            </div>
-            <button
-              onClick={() => handleDownload('mac')}
-              disabled={isLoading}
-              className="px-4 py-2.5 bg-[#1E3A8A] hover:bg-blue-900 text-white font-extrabold text-xs rounded-lg shadow-sm flex items-center gap-1.5 transition-all hover:scale-[1.02] active:scale-[0.98]"
-            >
-              <Download className="w-4 h-4" />
-              <span>{lang === 'ar' ? 'تحميل الآن' : 'Download'}</span>
-            </button>
-          </div>
-
         </div>
 
         {/* Footer info notice */}

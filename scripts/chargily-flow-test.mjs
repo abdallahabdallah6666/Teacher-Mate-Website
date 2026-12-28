@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import https from 'node:https';
+import { EventEmitter } from 'node:events';
 import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -186,7 +188,7 @@ globalThis.fetch = async (url, init = {}) => {
       status: 'pending',
     });
   }
-  if (request.url === 'https://licenseseat.com/api/v1/products/teacher-mate/licenses') {
+  if (request.url === 'https://licenseseat.com/api/v1/products/teacher-mate/licenses/issue') {
     const licenseBody = JSON.parse(init.body);
     if (unknownLicenseOrders.has(licenseBody.metadata.order_id)) {
       throw new Error('simulated LicenseSeat timeout');
@@ -197,6 +199,7 @@ globalThis.fetch = async (url, init = {}) => {
         id: 'license-seat-test-1',
         key: 'LS-TEST-1234-5678',
         plan_key: 'pro-annual',
+        customer_id: 'cust-test-1',
         expires_at: '2027-09-25T00:00:00Z',
         seat_limit: 3,
       },
@@ -215,6 +218,93 @@ globalThis.fetch = async (url, init = {}) => {
     });
   }
   throw new Error(`Unexpected outbound request in mock test: ${request.url}`);
+};
+
+// Intercept node:https requests to licenseseat.com (server.ts uses node:https so no Sec-Fetch-Mode header is sent)
+const realHttpsRequest = https.request.bind(https);
+https.request = (opts, callback) => {
+  const hostname = typeof opts === 'string' ? new URL(opts).hostname : opts.hostname;
+  if (hostname !== 'licenseseat.com') {
+    return realHttpsRequest(opts, callback);
+  }
+  const url = typeof opts === 'string' ? opts : `${opts.protocol || 'https:'}//${hostname}${opts.path || ''}`;
+  const reqEmitter = new EventEmitter();
+  const chunks = [];
+  reqEmitter.write = (chunk) => {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+    return true;
+  };
+  reqEmitter.destroy = (err) => {
+    if (err) queueMicrotask(() => reqEmitter.emit('error', err));
+    return reqEmitter;
+  };
+  reqEmitter.end = (chunk) => {
+    if (chunk) reqEmitter.write(chunk);
+    const bodyStr = Buffer.concat(chunks).toString('utf8');
+    const headers = opts.headers || {};
+    const record = { url, init: { method: opts.method || 'GET', headers, body: bodyStr } };
+    externalRequests.push(record);
+
+    // Ensure no browser-like headers leak on LicenseSeat Seller API calls
+    const headerKeys = Object.keys(headers).map((k) => k.toLowerCase());
+    assert.ok(!headerKeys.includes('sec-fetch-mode'), 'must not send Sec-Fetch-Mode to LicenseSeat');
+    assert.ok(!headerKeys.includes('origin'), 'must not send Origin to LicenseSeat');
+    assert.ok(!headerKeys.includes('referer'), 'must not send Referer to LicenseSeat');
+
+    const respond = (status, data) => {
+      const resEmitter = new EventEmitter();
+      resEmitter.statusCode = status;
+      resEmitter.setEncoding = () => {};
+      callback(resEmitter);
+      queueMicrotask(() => {
+        resEmitter.emit('data', JSON.stringify(data));
+        resEmitter.emit('end');
+      });
+    };
+
+    if (url === 'https://licenseseat.com/api/v1/products/teacher-mate/licenses/issue') {
+      const licenseBody = bodyStr ? JSON.parse(bodyStr) : {};
+      // Mirror live LicenseSeat strict validation: scalar fields only
+      for (const [k, v] of Object.entries(licenseBody)) {
+        if (v !== null && typeof v === 'object') {
+          respond(422, { error: { code: 'invalid_request', message: 'Use a JSON object with scalar fields.' } });
+          return reqEmitter;
+        }
+      }
+      const idempKey = String(headers['Idempotency-Key'] || headers['idempotency-key'] || '');
+      const isUnknown = Array.from(unknownLicenseOrders).some((orderId) => idempKey.includes(orderId));
+      if (isUnknown) {
+        queueMicrotask(() => reqEmitter.emit('error', new Error('simulated LicenseSeat timeout')));
+        return reqEmitter;
+      }
+      respond(200, {
+        object: 'license',
+        id: 'license-seat-test-1',
+        key: 'LS-TEST-1234-5678',
+        plan_key: licenseBody.plan_key || 'pro-annual',
+        customer_id: 'cust-test-1',
+      });
+      return reqEmitter;
+    }
+
+    if (url === 'https://licenseseat.com/api/v1/products/teacher-mate/licenses/validate') {
+      const body = bodyStr ? JSON.parse(bodyStr) : {};
+      respond(200, {
+        object: 'validation_result',
+        valid: body.license_key === 'LS-TEST-1234-5678',
+        license: {
+          key: body.license_key,
+          plan_key: 'pro-annual',
+          expires_at: '2027-09-25T00:00:00Z',
+        },
+      });
+      return reqEmitter;
+    }
+
+    queueMicrotask(() => reqEmitter.emit('error', new Error(`Unexpected HTTPS request in mock test: ${url}`)));
+    return reqEmitter;
+  };
+  return reqEmitter;
 };
 
 function jsonResponse(status, data) {
@@ -277,7 +367,7 @@ function cleanup() {
 try {
   await waitForServer();
 
-  // 1. User Registration (must stay trial until payment succeeds)
+  // 1. Direct unpaid registration must be blocked (user is only added after payment succeeds)
   const registration = await request('POST', '/api/auth/register', {
     firstName: 'Test',
     lastName: 'Teacher',
@@ -286,34 +376,24 @@ try {
     password: 'not-a-real-password',
     primaryGrade: '4AP',
   });
-  assert.equal(registration.status, 200, registration.body);
-  assert.equal(
-    JSON.parse(registration.body).user.licenseStatus,
-    'trial',
-    'signup must not activate before payment',
-  );
-
-  // Confirm registration admin notification arrives over SMTP without password hash (register fires it async)
-  for (let i = 0; i < 40; i += 1) {
-    if (smtpMessages.some((m) => m.to.some((t) => t.includes('abdallahbourrich66@gmail.com')))) break;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  assert.ok(
-    smtpMessages.some((m) => m.to.some((t) => t.includes('abdallahbourrich66@gmail.com'))),
-    'admin notification email must be sent on account creation',
-  );
-  for (const m of smtpMessages) {
-    assert.ok(!m.raw.includes('scrypt$'), 'outbound SMTP email must never contain password hash');
-  }
+  assert.equal(registration.status, 402, 'unpaid direct registration must be rejected');
   const smtpCountAfterSignup = smtpMessages.length;
+  assert.equal(smtpCountAfterSignup, 0, 'no signup/admin emails before payment succeeds');
 
-  // 2. Chargily Checkout Creation + Idempotent Retry
+  // 2. Chargily Checkout Creation with pendingUser + Idempotent Retry
   const firstOrderId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const firstCheckoutRequest = {
     planId: 'pro',
     userEmail: 'licenseseat-test@example.invalid',
     userName: 'Test Teacher',
     orderId: firstOrderId,
+    pendingUser: {
+      fullName: 'Test Teacher',
+      phoneNumber: '0550123456',
+      wilaya: '16 - الجزائر',
+      primaryGrade: '4AP',
+      password: 'not-a-real-password',
+    },
   };
   const checkoutResponse = await request('POST', '/api/checkout/chargily', firstCheckoutRequest);
   assert.equal(checkoutResponse.status, 200, checkoutResponse.body);
@@ -321,12 +401,14 @@ try {
   assert.equal(checkout.success, true);
   assert.equal(checkout.orderId, firstOrderId);
   assert.equal(checkout.licenseKey, undefined, 'license key must not be disclosed before paid event');
+  assert.equal(checkout.pendingUser, undefined, 'pendingUser must never be exposed in API responses');
   assert.equal(externalRequests[0].url, 'https://pay.chargily.net/test/api/v2/checkouts');
   const checkoutPayload = JSON.parse(externalRequests[0].init.body);
   assert.equal(checkoutPayload.amount, 3000, 'default Pro plan price must be 3000 DZD');
   assert.equal(checkoutPayload.currency, 'dzd');
   assert.match(checkoutPayload.webhook_endpoint, /\/api\/webhooks\/chargily$/);
   assert.equal(checkoutPayload.metadata.orderId, checkout.orderId);
+  assert.equal(checkoutPayload.metadata.pendingUser, undefined, 'password/pendingUser must never be sent to Chargily');
 
   const retrySameCheckout = await request('POST', '/api/checkout/chargily', firstCheckoutRequest);
   assert.equal(retrySameCheckout.status, 200);
@@ -336,6 +418,14 @@ try {
   let status = await request('GET', `/api/checkout/chargily/status/${checkout.orderId}`);
   assert.equal(JSON.parse(status.body).status, 'pending');
   assert.equal(JSON.parse(status.body).emailSent, false);
+  assert.equal(JSON.parse(status.body).user, null, 'user must NOT exist in DB while payment is pending');
+
+  // Verify user cannot log in before payment succeeds
+  const loginBeforePaid = await request('POST', '/api/auth/login', {
+    email: 'licenseseat-test@example.invalid',
+    password: 'not-a-real-password',
+  });
+  assert.equal(loginBeforePaid.status, 401, 'unpaid user must not exist or be able to log in');
 
   // 3. Chargily Webhook Signature Verification + LicenseSeat Issuance + SMTP Delivery
   const event = {
@@ -366,12 +456,13 @@ try {
   });
   assert.equal(validWebhook.status, 200, validWebhook.body);
 
-  const licenseReq = externalRequests.find((r) => r.url.includes('licenseseat.com'));
-  assert.ok(licenseReq, 'LicenseSeat creation request must be made');
+  const licenseReq = externalRequests.find((r) => r.url.endsWith('/licenses/issue'));
+  assert.ok(licenseReq, 'LicenseSeat /licenses/issue request must be made');
   const licenseRequest = JSON.parse(licenseReq.init.body);
   assert.equal(licenseRequest.plan_key, 'pro-annual');
-  assert.equal(licenseRequest.metadata.order_id, checkout.orderId);
-  assert.equal(licenseRequest.metadata.buyer_email, 'licenseseat-test@example.invalid');
+  assert.equal(licenseRequest.customer_email, 'licenseseat-test@example.invalid', 'owner customer_email must be attached');
+  assert.equal(licenseRequest.metadata, undefined, 'must not send nested metadata object to /licenses/issue');
+  assert.equal(licenseReq.init.headers['Idempotency-Key'], `chargily-order-${checkout.orderId}`);
 
   // Verify real Nodemailer SMTP sent customer license email FIRST, then admin notification
   const paymentEmails = smtpMessages.slice(smtpCountAfterSignup);
@@ -387,6 +478,22 @@ try {
   );
   assert.match(paymentEmails[1].decoded, /LS-TEST-1234-5678/, 'admin email must include license key');
   assert.match(paymentEmails[1].decoded, /3,000/, 'admin email must include paid amount');
+  for (const m of smtpMessages) {
+    assert.ok(!m.raw.includes('scrypt$'), 'outbound SMTP email must never contain password hash');
+  }
+
+  // Verify user IS now created in DB with active license and can log in after payment succeeded
+  const paidStatus = await request('GET', `/api/checkout/chargily/status/${checkout.orderId}`);
+  const paidStatusJson = JSON.parse(paidStatus.body);
+  assert.equal(paidStatusJson.status, 'paid');
+  assert.equal(paidStatusJson.user?.email, 'licenseseat-test@example.invalid');
+  assert.equal(paidStatusJson.user?.licenseStatus, 'active');
+  assert.equal(paidStatusJson.user?.password, undefined, 'password must never be returned');
+  const loginAfterPaid = await request('POST', '/api/auth/login', {
+    email: 'licenseseat-test@example.invalid',
+    password: 'not-a-real-password',
+  });
+  assert.equal(loginAfterPaid.status, 200, 'paid user must be able to log in after payment succeeded');
   for (const m of paymentEmails) {
     assert.ok(!m.raw.includes('scrypt$'), 'payment SMTP emails must never contain password hash');
   }
@@ -456,7 +563,7 @@ try {
   });
   const unknownLicenseCheckout = JSON.parse(unknownLicenseCheckoutResponse.body);
   const unknownLicenseCreate = externalRequests.filter((item) =>
-    item.url.endsWith('/licenses'),
+    item.url.endsWith('/licenses/issue'),
   ).length;
   unknownLicenseOrders.add(unknownLicenseCheckout.orderId);
   const unknownLicensePayload = externalRequests.findLast((item) =>
@@ -492,7 +599,7 @@ try {
     signature: unknownLicenseReplaySig,
   });
   assert.equal(
-    externalRequests.filter((item) => item.url.endsWith('/licenses')).length,
+    externalRequests.filter((item) => item.url.endsWith('/licenses/issue')).length,
     unknownLicenseCreate + 1,
     'ambiguous LicenseSeat creation must not be retried blindly',
   );
@@ -505,7 +612,7 @@ try {
   });
   const retryEmailCheckout = JSON.parse(retryEmailResponse.body);
   const retryEmailCreate = externalRequests.filter((item) =>
-    item.url.endsWith('/licenses'),
+    item.url.endsWith('/licenses/issue'),
   ).length;
   const retryEmailPayload = externalRequests.findLast((item) =>
     item.url.endsWith('/api/v2/checkouts'),
@@ -538,7 +645,7 @@ try {
   });
   assert.equal(successfulEmailRetry.status, 200, successfulEmailRetry.body);
   assert.equal(
-    externalRequests.filter((item) => item.url.endsWith('/licenses')).length,
+    externalRequests.filter((item) => item.url.endsWith('/licenses/issue')).length,
     retryEmailCreate + 1,
     'email retry must not recreate the license',
   );

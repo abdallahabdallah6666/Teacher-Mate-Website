@@ -2,6 +2,14 @@ import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
 
 
+export type PendingUserProfile = {
+  fullName: string;
+  passwordHash: string;
+  phoneNumber: string;
+  wilaya: string;
+  primaryGrade: string;
+};
+
 export type PaymentOrder = {
   orderId: string;
   checkoutId?: string;
@@ -11,6 +19,7 @@ export type PaymentOrder = {
   userName: string;
   amount: number;
   promoCode?: string;
+  pendingUser?: PendingUserProfile | null;
   licenseKey?: string;
   licenseSeatLicenseId?: string;
   resendEmailId?: string;

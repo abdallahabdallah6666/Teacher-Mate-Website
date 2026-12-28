@@ -167,8 +167,8 @@ export async function persistLicense(lic: any): Promise<void> {
       lic.issuedAt || new Date().toISOString().split('T')[0],
       lic.expiresAt || null,
       lic.paidVia || 'Chargily Pay v2 (Edahabia/CIB)',
-      lic.amountDZD ? Number(lic.amountDZD) : 3000,
-      lic.originalPriceDZD ? Number(lic.originalPriceDZD) : null,
+      lic.amountDZD !== undefined && lic.amountDZD !== null ? Number(lic.amountDZD) : 0,
+      lic.originalPriceDZD !== undefined && lic.originalPriceDZD !== null ? Number(lic.originalPriceDZD) : null,
       lic.promoCode || null,
       lic.discountPercent ? Number(lic.discountPercent) : null,
       lic.maxDevices ? Number(lic.maxDevices) : 1,
@@ -179,6 +179,45 @@ export async function persistLicense(lic: any): Promise<void> {
   } catch (err) {
     console.error('[SolidDB] Error persisting license to PostgreSQL:', err);
   }
+}
+
+export async function findLicenseKeysByEmail(email: string): Promise<string[]> {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanEmail) return [];
+
+  const keys = new Set<string>();
+
+  for (const [key, lic] of dbLicenses.entries()) {
+    const licUserEmail = String(lic?.userEmail || '').trim().toLowerCase();
+    const licOwnerEmail = String(lic?.ownerEmail || '').trim().toLowerCase();
+    if (licUserEmail === cleanEmail || licOwnerEmail === cleanEmail) {
+      if (key && key.trim()) keys.add(key.trim());
+      if (typeof lic?.previousKey === 'string' && lic.previousKey.trim()) {
+        keys.add(lic.previousKey.trim());
+      }
+    }
+  }
+
+  try {
+    const pool = createPool();
+    const result = await pool.query(
+      `SELECT key, data->>'previousKey' AS previous_key
+       FROM licenses
+       WHERE LOWER(user_email) = $1
+          OR LOWER(COALESCE(data->>'ownerEmail', '')) = $1;`,
+      [cleanEmail]
+    );
+    for (const row of result.rows) {
+      if (typeof row?.key === 'string' && row.key.trim()) keys.add(row.key.trim());
+      if (typeof row?.previous_key === 'string' && row.previous_key.trim()) {
+        keys.add(row.previous_key.trim());
+      }
+    }
+  } catch (err) {
+    console.error('[SolidDB] Error querying licenses by email from PostgreSQL:', err);
+  }
+
+  return Array.from(keys);
 }
 
 // -------------------------------------------------------------

@@ -215,61 +215,49 @@ export const SignupModal: React.FC<SignupModalProps> = ({
     setPaymentError(null);
 
     try {
-      let buyerEmail = email.trim().toLowerCase();
-      let buyerName = fullName.trim();
-      let buyerWilaya = wilaya;
+      let buyerEmail = currentUser ? currentUser.email : email.trim().toLowerCase();
+      let buyerName = currentUser ? currentUser.fullName : fullName.trim();
+      let buyerWilaya = currentUser ? currentUser.wilaya : wilaya;
 
+      const checkoutPayload: Record<string, any> = {
+        planId: selectedPlanForCheckout?.id || 'pro',
+        userEmail: buyerEmail,
+        userName: buyerName,
+        wilaya: buyerWilaya,
+        orderId: checkoutOrderId,
+        promoCode: promoCode
+      };
+
+      // New users are only created in the database AFTER Chargily confirms payment succeeded.
       if (!currentUser) {
-        // Register user first
-        const regRes = await fetch('/api/auth/register', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            fullName: buyerName,
-            email: buyerEmail,
-            phoneNumber: phoneNumber.trim(),
-            wilaya: buyerWilaya,
-            password,
-            primaryGrade
-          })
-        });
-
-        const regCt = regRes.headers.get('content-type');
-        const regJson = regCt && regCt.includes('application/json') ? await regRes.json() : {};
-        if (!regRes.ok || regJson.error) {
-          setProcessingPayment(false);
-          setStep('form');
-          setError(regJson.error || 'Registration failed');
-          return;
-        }
-
-        if (regJson.user) {
-          buyerEmail = regJson.user.email;
-          buyerName = regJson.user.fullName;
-          buyerWilaya = regJson.user.wilaya;
-        }
-      } else {
-        buyerEmail = currentUser.email;
-        buyerName = currentUser.fullName;
-        buyerWilaya = currentUser.wilaya;
+        checkoutPayload.pendingUser = {
+          fullName: buyerName,
+          phoneNumber: phoneNumber.trim(),
+          wilaya: buyerWilaya,
+          primaryGrade,
+          password
+        };
       }
 
       const checkoutRes = await fetch('/api/checkout/chargily', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          planId: selectedPlanForCheckout?.id || 'pro',
-          userEmail: buyerEmail,
-          userName: buyerName,
-          wilaya: buyerWilaya,
-          orderId: checkoutOrderId,
-          promoCode: promoCode
-        })
+        body: JSON.stringify(checkoutPayload)
       });
 
       const checkoutCt = checkoutRes.headers.get('content-type');
       const checkoutJson = checkoutCt && checkoutCt.includes('application/json') ? await checkoutRes.json() : {};
       if (!checkoutRes.ok || !checkoutJson.checkoutUrl) {
+        if (checkoutRes.status === 409 && !currentUser) {
+          setProcessingPayment(false);
+          setStep('form');
+          setError(checkoutJson.error || (
+            lang === 'ar'
+              ? 'يوجد حساب مسجل بهذا البريد الإلكتروني بالفعل.'
+              : 'An account with this email already exists.'
+          ));
+          return;
+        }
         setPaymentError(checkoutJson.error || (
           lang === 'ar'
             ? 'تعذر بدء الدفع. يرجى المحاولة لاحقاً.'

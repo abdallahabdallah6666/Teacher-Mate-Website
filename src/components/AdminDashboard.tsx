@@ -41,7 +41,6 @@ import {
   MessageSquare,
   Download,
   ExternalLink,
-  Laptop,
   Monitor
 } from 'lucide-react';
 import {
@@ -70,7 +69,7 @@ interface AdminDashboardProps {
   onExitToSite?: () => void;
 }
 
-type AdminTab = 'overview' | 'accounts' | 'sales' | 'pricing' | 'promos' | 'downloads' | 'tutorials' | 'enquiries' | 'smtp';
+type AdminTab = 'overview' | 'accounts' | 'sales' | 'pricing' | 'promos' | 'downloads' | 'tutorials' | 'enquiries';
 
 const DEFAULT_PRICING: PricingSettings = {
   currencyDZD: 'DZD (Algerian Dinar)',
@@ -125,6 +124,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
   // Sales state
   const [salesList, setSalesList] = useState<LicenseRecord[]>([]);
   const [searchSales, setSearchSales] = useState<string>('');
+  const [filterSalesOp, setFilterSalesOp] = useState<string>('all');
   const [isIssueLicenseOpen, setIsIssueLicenseOpen] = useState<boolean>(false);
 
   // Pricing state
@@ -135,8 +135,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
 
   // App Downloads state
   const [downloadSettings, setDownloadSettings] = useState<DownloadSettings>({
-    windowsUrl: 'https://github.com/TeacherCompanion/releases/download/v2.4/TeacherCompanion_v2.4_Setup.exe',
-    macUrl: 'https://github.com/TeacherCompanion/releases/download/v2.4/TeacherCompanion_v2.4_macOS.dmg',
+    windowsUrl: '',
+    macUrl: '',
     version: '2.4.0-DZ',
     releaseDate: '2026-09-01',
     notesAr: 'الإصدار الرسمي 2.4.0 المعتمد لأساتذة التعليم الابتدائي الجزائري',
@@ -146,7 +146,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
   const [isSavingDownloads, setIsSavingDownloads] = useState<boolean>(false);
   const [downloadSuccessMsg, setDownloadSuccessMsg] = useState<string | null>(null);
   const [downloadErrorMsg, setDownloadErrorMsg] = useState<string | null>(null);
-  const [copiedLinkType, setCopiedLinkType] = useState<'windows' | 'mac' | null>(null);
+  const [copiedLinkType, setCopiedLinkType] = useState<'windows' | null>(null);
   
   const [promosList, setPromosList] = useState<Array<{
     code: string;
@@ -249,24 +249,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [copiedPreparedEmail, setCopiedPreparedEmail] = useState<boolean>(false);
 
-  // SMTP Settings State
-  const [smtpSettings, setSmtpSettings] = useState({
-    service: 'gmail',
-    host: 'smtp.gmail.com',
-    port: 587,
-    secure: false,
-    user: 'teachermatehelp@gmail.com',
-    pass: '',
-    hasPassword: false,
-    fromName: 'رفيق المعلم الجزائري - Teacher Mate DZ',
-    fromEmail: 'teachermatehelp@gmail.com'
-  });
-  const [loadingSmtp, setLoadingSmtp] = useState<boolean>(false);
-  const [savingSmtp, setSavingSmtp] = useState<boolean>(false);
-  const [testingSmtp, setTestingSmtp] = useState<boolean>(false);
-  const [testEmailTarget, setTestEmailTarget] = useState<string>('');
-  const [smtpFeedback, setSmtpFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-
   const [newTutorialForm, setNewTutorialForm] = useState({
     titleAr: '',
     descriptionAr: '',
@@ -346,8 +328,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
       const res = await fetch('/api/admin/downloads');
       if (res.ok) {
         const data = await res.json();
-        if (data && (data.windowsUrl || data.macUrl)) {
-          setDownloadSettings(data);
+        if (data && typeof data === 'object') {
+          setDownloadSettings({
+            ...data,
+            windowsUrl: typeof data.windowsUrl === 'string' ? data.windowsUrl.trim() : '',
+            macUrl: ''
+          });
         }
       }
     } catch (e) {
@@ -366,12 +352,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
       const res = await fetch('/api/admin/downloads', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(downloadSettings)
+        body: JSON.stringify({
+          ...downloadSettings,
+          windowsUrl: downloadSettings.windowsUrl.trim(),
+          macUrl: ''
+        })
       });
       const data = await res.json();
       if (res.ok && data?.success) {
         if (data.downloads) {
-          setDownloadSettings(data.downloads);
+          setDownloadSettings({
+            ...data.downloads,
+            windowsUrl: typeof data.downloads.windowsUrl === 'string' ? data.downloads.windowsUrl.trim() : '',
+            macUrl: ''
+          });
         }
         setDownloadSuccessMsg('✅ تم حفظ روابط التحميل بنجاح وتم ربطها فورياً بأزرار التحميل للموقع!');
         setTimeout(() => setDownloadSuccessMsg(null), 4500);
@@ -386,9 +380,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
     }
   };
 
-  const handleCopyDownloadLink = (type: 'windows' | 'mac', url: string) => {
-    if (!url) return;
-    navigator.clipboard.writeText(url);
+  const handleCopyDownloadLink = (type: 'windows', url: string) => {
+    if (!url.trim()) return;
+    navigator.clipboard.writeText(url.trim());
     setCopiedLinkType(type);
     setTimeout(() => setCopiedLinkType(null), 2500);
   };
@@ -586,13 +580,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
         const emailInfo = json.emailSent
           ? ` | ✉️ تم إرسال مفتاح الترخيص وبيانات التفعيل إلى بريد المعلم (${json.emailRecipient}) مباشرة عبر Nodemailer`
           : json.notConfigured
-          ? ` | ⚠️ لم يتم حفظ كلمة مرور بريد الإرسال (Gmail App Password) في إعدادات SMTP بعد. تم تجهيز نص الرسالة للنسخ الفوري بالزر أدناه.`
+          ? ` | ⚠️ لم يتم ضبط كلمة مرور بريد الإرسال في متغيرات البيئة (Secrets) بعد. تم تجهيز نص الرسالة للنسخ الفوري بالزر أدناه.`
           : json.emailError
           ? ` | ⚠️ تنبيه البريد: ${json.emailError}`
           : '';
 
         setUserFeedback({
-          type: 'success',
+          type: json.emailSent === false && json.emailError ? 'error' : 'success',
           text: `تم إنشاء حساب المعلم "${json.user?.fullName || 'الأستاذ'}" بنجاح! مفتاح الترخيص: ${json.user?.licenseKey || ''}${emailInfo}`,
           preparedEmail: json.preparedEmail,
           recipient: json.emailRecipient
@@ -658,26 +652,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
       let res = await fetch(`/api/admin/users/${encodeURIComponent(targetEmail)}`, {
         method: 'DELETE'
       });
-      if (!res.ok) {
-        // Fallback to POST /delete in case DELETE method is blocked by iframe proxy
+      if (res.status === 405) {
+        // Fallback to POST /delete only if DELETE method is blocked by proxy
         res = await fetch(`/api/admin/users/${encodeURIComponent(targetEmail)}/delete`, {
           method: 'POST'
         });
       }
 
+      const json = await res.json().catch(() => ({}));
       if (res.ok) {
-        // Instantly update user list state
         setUsersList(prev => prev.filter(u => u.email.toLowerCase() !== targetEmail.toLowerCase()));
+        const results: Array<{ key: string; success: boolean; alreadyRevoked?: boolean; notFound?: boolean }> =
+          Array.isArray(json.revocationResults) ? json.revocationResults : [];
+        const remoteRevokedKeys = results.filter(r => r.success).map(r => r.key);
+        const notFoundKeys = results.filter(r => r.notFound).map(r => r.key);
+
+        let message = `تم حذف حساب المعلم "${targetName}" (${targetEmail}) بنجاح.`;
+        if (remoteRevokedKeys.length > 0) {
+          message += ` وتم إلغاء ${remoteRevokedKeys.length} ترخيص عبر LicenseSeat API: ${remoteRevokedKeys.join(', ')}`;
+        }
+        if (notFoundKeys.length > 0) {
+          message += ` (تنبيه: المفاتيح التالية لم يُعثر عليها في LicenseSeat وتم تعليمها كملغاة محلياً: ${notFoundKeys.join(', ')})`;
+        }
+
         setUserFeedback({
           type: 'success',
-          text: `تم حذف حساب المعلم "${targetName}" (${targetEmail}) بنجاح وإلغاء ترخيصه فوراً عبر LicenseSeat API.`
+          text: message
         });
         setUserToDelete(null);
         fetchUsers();
         fetchSales();
         fetchStats();
       } else {
-        const json = await res.json().catch(() => ({}));
+        setUserToDelete(null);
         setUserFeedback({
           type: 'error',
           text: json.error || 'Failed to delete user account.'
@@ -685,6 +692,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
       }
     } catch (err: any) {
       console.error(err);
+      setUserToDelete(null);
       setUserFeedback({
         type: 'error',
         text: err?.message || 'Network error occurred while deleting user'
@@ -707,6 +715,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
           text: `تم إرسال مفتاح الترخيص بنجاح إلى بريد المعلم (${email}) عبر Nodemailer!`
         });
         fetchUsers();
+        fetchSales();
       } else {
         setUserFeedback({
           type: 'error',
@@ -788,11 +797,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
       });
       if (res.ok) {
         const json = await res.json().catch(() => ({}));
+        const emailInfo = json.emailSent
+          ? ` | ✉️ تم إرسال المفتاح الجديد إلى (${json.emailRecipient || email})`
+          : json.emailError
+          ? ` | ⚠️ تعذر إرسال البريد: ${json.emailError}`
+          : '';
         setUserFeedback({
-          type: 'success',
-          text: `License key renewed successfully for ${email}. New key: ${json.newKey || ''}`
+          type: json.emailSent === false && json.emailError ? 'error' : 'success',
+          text: `تم تجديد مفتاح الترخيص بنجاح للمعلم (${email}). المفتاح الجديد: ${json.newKey || ''}${emailInfo}`,
+          preparedEmail: json.preparedEmail,
+          recipient: json.emailRecipient || email
         });
         fetchUsers();
+        fetchSales();
+        fetchStats();
       } else {
         const json = await res.json().catch(() => ({}));
         setUserFeedback({
@@ -821,13 +839,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
         const emailMsg = data.emailSent
           ? ` وتم إرسال المفتاح إلى بريد (${data.license.userEmail}) مباشرة عبر Nodemailer`
           : data.notConfigured
-          ? ' (يمكنك نسخ نص التفعيل بالزر أدناه أو إدخال App Password في تبويب إعدادات SMTP)'
+          ? ' (يمكنك نسخ نص التفعيل بالزر أدناه أو ضبط بيانات البريد في متغيرات البيئة (Secrets))'
           : data.emailError
           ? ` (تنبيه البريد: ${data.emailError})`
           : '';
 
         setUserFeedback({
-          type: 'success',
+          type: data.emailSent === false && data.emailError ? 'error' : 'success',
           text: `تم إصدار الرخصة بنجاح للمعلم "${data.license.userName}"! المفتاح: ${data.license.key}${emailMsg}`,
           preparedEmail: data.preparedEmail,
           recipient: data.license.userEmail
@@ -892,92 +910,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
         type: 'error',
         text: err?.message || 'حدث خطأ في الاتصال أثناء إلغاء الرخصة'
       });
-    }
-  };
-
-  // SMTP Management Handlers
-  const fetchSmtpSettings = async () => {
-    setLoadingSmtp(true);
-    try {
-      const res = await fetch('/api/admin/smtp-settings');
-      if (res.ok) {
-        const data = await res.json();
-        setSmtpSettings(prev => ({
-          ...prev,
-          ...data,
-          user: data.user || 'teachermatehelp@gmail.com',
-          fromEmail: data.fromEmail || 'teachermatehelp@gmail.com',
-          pass: ''
-        }));
-      }
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setLoadingSmtp(false);
-    }
-  };
-
-  const handleSaveSmtp = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSavingSmtp(true);
-    setSmtpFeedback(null);
-    try {
-      const res = await fetch('/api/admin/smtp-settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(smtpSettings)
-      });
-      const data = await res.json();
-      if (res.ok && data.success) {
-        setSmtpFeedback({
-          type: 'success',
-          text: '✅ تم حفظ إعدادات خادم البريد (Nodemailer SMTP) بنجاح! جاهز لإرسال الرخص لبريد أي معلم.'
-        });
-        fetchSmtpSettings();
-      } else {
-        setSmtpFeedback({
-          type: 'error',
-          text: data.error || 'فشل حفظ إعدادات البريد'
-        });
-      }
-    } catch (err: any) {
-      setSmtpFeedback({
-        type: 'error',
-        text: err?.message || 'خطأ في الاتصال أثناء حفظ الإعدادات'
-      });
-    } finally {
-      setSavingSmtp(false);
-    }
-  };
-
-  const handleTestSmtp = async () => {
-    setTestingSmtp(true);
-    setSmtpFeedback(null);
-    try {
-      const res = await fetch('/api/admin/smtp/test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ targetEmail: testEmailTarget || smtpSettings.user })
-      });
-      const data = await res.json();
-      if (res.ok && data.success) {
-        setSmtpFeedback({
-          type: 'success',
-          text: `✅ تم إرسال الرسالة التجريبية بنجاح إلى (${data.recipient}) عبر Nodemailer!`
-        });
-      } else {
-        setSmtpFeedback({
-          type: 'error',
-          text: data.error || 'فشل فحص اتصال SMTP'
-        });
-      }
-    } catch (err: any) {
-      setSmtpFeedback({
-        type: 'error',
-        text: err?.message || 'خطأ في الاتصال أثناء فحص البريد'
-      });
-    } finally {
-      setTestingSmtp(false);
     }
   };
 
@@ -1363,11 +1295,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
     return matchesSearch && matchesRole && matchesStatus;
   });
 
-  const filteredSales = salesList.filter(s =>
-    s.key.toLowerCase().includes(searchSales.toLowerCase()) ||
-    s.userEmail.toLowerCase().includes(searchSales.toLowerCase()) ||
-    (s.userName && s.userName.toLowerCase().includes(searchSales.toLowerCase()))
-  );
+  const resolveSalesOperation = (s: LicenseRecord): string => {
+    if (s.operationType) return s.operationType;
+    if (s.status === 'revoked') return 'revoked';
+    const via = String(s.paidVia || '').toLowerCase();
+    if (via.includes('renewal')) return 'renewed';
+    if (via.includes('manual')) return 'issued';
+    if (via.includes('chargily')) return 'sale';
+    return 'issued';
+  };
+
+  const filteredSales = salesList.filter(s => {
+    const q = searchSales.toLowerCase().trim();
+    const op = resolveSalesOperation(s);
+    const matchesOp = filterSalesOp === 'all' || op === filterSalesOp;
+    const matchesQuery = !q
+      || s.key.toLowerCase().includes(q)
+      || s.userEmail.toLowerCase().includes(q)
+      || (s.userName && s.userName.toLowerCase().includes(q))
+      || (s.previousKey && s.previousKey.toLowerCase().includes(q))
+      || (s.replacedByKey && s.replacedByKey.toLowerCase().includes(q))
+      || (s.paidVia && s.paidVia.toLowerCase().includes(q))
+      || op.includes(q);
+    return matchesOp && matchesQuery;
+  });
 
   const filteredInquiries = inquiriesList.filter(inq => {
     if (filterInquiryStatus === 'sos') return inq.isSOS;
@@ -1561,7 +1512,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
             <Download className="w-4 h-4" />
             <span>Download Links</span>
             <span className="px-1.5 py-0.2 bg-slate-950 text-teal-300 text-[10px] rounded-full">
-              Win / Mac
+              Windows
             </span>
           </button>
 
@@ -1591,24 +1542,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
               <span className="px-1.5 py-0.2 bg-red-600 text-white text-[10px] font-extrabold rounded-full animate-bounce">
                 {stats.sosInquiriesCount} SOS
               </span>
-            )}
-          </button>
-
-          <button
-            onClick={() => {
-              setActiveTab('smtp');
-              fetchSmtpSettings();
-            }}
-            className={`px-4 py-2.5 rounded-xl transition-all flex items-center gap-2 whitespace-nowrap ${
-              activeTab === 'smtp'
-                ? 'bg-[#0D9488] text-white shadow-md shadow-teal-500/20'
-                : 'text-slate-400 hover:text-white hover:bg-slate-800'
-            }`}
-          >
-            <Mail className="w-4 h-4" />
-            <span>Email & SMTP (Nodemailer)</span>
-            {smtpSettings.hasPassword && (
-              <span className="w-2 h-2 rounded-full bg-emerald-400" title="SMTP Configured"></span>
             )}
           </button>
         </div>
@@ -2102,21 +2035,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
         {activeTab === 'sales' && (
           <div className="space-y-4 animate-fadeIn">
             
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-slate-800/80 border border-slate-700/80 rounded-2xl p-4">
-              <div className="relative w-full sm:w-80">
-                <Search className="w-4 h-4 text-slate-400 absolute top-3 left-3" />
-                <input
-                  type="text"
-                  value={searchSales}
-                  onChange={(e) => setSearchSales(e.target.value)}
-                  placeholder="Search license key, email or customer..."
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl pl-9 pr-3 py-2 text-xs text-white focus:outline-none focus:border-teal-500"
-                />
+            <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 bg-slate-800/80 border border-slate-700/80 rounded-2xl p-4">
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 flex-1">
+                <div className="relative w-full sm:w-80">
+                  <Search className="w-4 h-4 text-slate-400 absolute top-3 left-3" />
+                  <input
+                    type="text"
+                    value={searchSales}
+                    onChange={(e) => setSearchSales(e.target.value)}
+                    placeholder="Search key, previous key, email or operation..."
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl pl-9 pr-3 py-2 text-xs text-white focus:outline-none focus:border-teal-500"
+                  />
+                </div>
+
+                <select
+                  value={filterSalesOp}
+                  onChange={(e) => setFilterSalesOp(e.target.value)}
+                  className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-slate-200 focus:outline-none focus:border-teal-500"
+                >
+                  <option value="all">All Operations ({salesList.length})</option>
+                  <option value="sale">Sales</option>
+                  <option value="issued">Issued</option>
+                  <option value="renewed">Renewals</option>
+                  <option value="updated">Updates</option>
+                  <option value="revoked">Revoked</option>
+                </select>
               </div>
 
               <button
                 onClick={() => setIsIssueLicenseOpen(true)}
-                className="w-full sm:w-auto px-4 py-2.5 bg-[#0D9488] hover:bg-teal-700 text-white font-extrabold text-xs rounded-xl shadow-md transition-all flex items-center justify-center gap-2"
+                className="w-full lg:w-auto px-4 py-2.5 bg-[#0D9488] hover:bg-teal-700 text-white font-extrabold text-xs rounded-xl shadow-md transition-all flex items-center justify-center gap-2"
               >
                 <Plus className="w-4 h-4" />
                 <span>Issue Manual License</span>
@@ -2129,62 +2077,128 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
                   <thead className="bg-slate-900/90 border-b border-slate-700 text-slate-400 font-bold uppercase tracking-wider text-[11px]">
                     <tr>
                       <th className="p-4">License Key</th>
+                      <th className="p-4">Operation</th>
                       <th className="p-4">Buyer / Customer</th>
                       <th className="p-4">Plan Name</th>
                       <th className="p-4">Amount (DZD)</th>
-                      <th className="p-4">Payment Method</th>
-                      <th className="p-4">Date Issued</th>
+                      <th className="p-4">Source / Method</th>
+                      <th className="p-4">Date</th>
                       <th className="p-4">Status</th>
                       <th className="p-4 text-center">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-700/60 text-slate-300 font-medium">
-                    {filteredSales.map((s) => (
-                      <tr key={s.id} className="hover:bg-slate-700/30 transition-colors">
-                        <td className="p-4 font-mono text-teal-400 font-bold">
-                          {s.key}
-                        </td>
-                        <td className="p-4">
-                          <div className="font-extrabold text-white">{s.userName || 'Customer'}</div>
-                          <div className="text-[11px] text-slate-400 font-mono">{s.userEmail}</div>
-                        </td>
-                        <td className="p-4 font-extrabold text-slate-200">
-                          {s.plan === 'pro' ? 'Personal Yearly License' : s.plan.toUpperCase()}
-                        </td>
-                        <td className="p-4 font-extrabold text-teal-300">
-                          {s.amountDZD?.toLocaleString()} DZD
-                        </td>
-                        <td className="p-4 text-slate-300 text-[11px]">
-                          {s.paidVia}
-                        </td>
-                        <td className="p-4 text-slate-400 text-[11px]">
-                          {s.issuedAt}
-                        </td>
-                        <td className="p-4">
-                          <span className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold ${
-                            s.status === 'active'
-                              ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30'
-                              : 'bg-red-500/10 text-red-400 border border-red-500/30'
-                          }`}>
-                            {s.status === 'active' ? 'Active' : 'Revoked'}
-                          </span>
-                        </td>
-                        <td className="p-4 text-center">
-                          {s.status === 'active' ? (
-                            <button
-                              onClick={() => handleRevokeLicense(s.key)}
-                              title="إلغاء الترخيص عبر LicenseSeat API"
-                              className="px-2.5 py-1 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 rounded-lg text-[10px] font-bold transition-colors flex items-center gap-1 mx-auto"
-                            >
-                              <Ban className="w-3 h-3" />
-                              <span>Revoke</span>
-                            </button>
-                          ) : (
-                            <span className="text-[10px] text-slate-500 italic">Revoked</span>
-                          )}
+                    {filteredSales.length === 0 ? (
+                      <tr>
+                        <td colSpan={9} className="p-8 text-center text-slate-400 text-xs">
+                          No license operations match the current filter.
                         </td>
                       </tr>
-                    ))}
+                    ) : filteredSales.map((s) => {
+                      const op = resolveSalesOperation(s);
+                      const opBadgeClass =
+                        op === 'sale'
+                          ? 'bg-emerald-500/10 text-emerald-300 border border-emerald-500/30'
+                          : op === 'renewed'
+                          ? 'bg-sky-500/10 text-sky-300 border border-sky-500/30'
+                          : op === 'revoked'
+                          ? 'bg-rose-500/10 text-rose-300 border border-rose-500/30'
+                          : op === 'updated'
+                          ? 'bg-amber-500/10 text-amber-300 border border-amber-500/30'
+                          : 'bg-teal-500/10 text-teal-300 border border-teal-500/30';
+                      const opLabel =
+                        op === 'sale'
+                          ? 'Sale'
+                          : op === 'renewed'
+                          ? 'Renewed'
+                          : op === 'revoked'
+                          ? 'Revoked'
+                          : op === 'updated'
+                          ? 'Updated'
+                          : 'Issued';
+                      const statusBadgeClass =
+                        s.status === 'active'
+                          ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30'
+                          : s.status === 'replaced'
+                          ? 'bg-slate-600/30 text-slate-300 border border-slate-500/40'
+                          : 'bg-red-500/10 text-red-400 border border-red-500/30';
+                      const statusLabel =
+                        s.status === 'active'
+                          ? 'Active'
+                          : s.status === 'replaced'
+                          ? 'Replaced'
+                          : s.status === 'expired'
+                          ? 'Expired'
+                          : 'Revoked';
+
+                      return (
+                        <tr key={`${s.id}-${s.key}`} className="hover:bg-slate-700/30 transition-colors">
+                          <td className="p-4">
+                            <div className="font-mono text-teal-400 font-bold">{s.key}</div>
+                            {s.previousKey && (
+                              <div className="text-[10px] text-slate-400 font-mono mt-0.5">
+                                from {s.previousKey}
+                              </div>
+                            )}
+                            {s.replacedByKey && (
+                              <div className="text-[10px] text-sky-400/90 font-mono mt-0.5">
+                                → {s.replacedByKey}
+                              </div>
+                            )}
+                          </td>
+                          <td className="p-4">
+                            <span className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold ${opBadgeClass}`}>
+                              {opLabel}
+                            </span>
+                          </td>
+                          <td className="p-4">
+                            <div className="font-extrabold text-white">{s.userName || 'Customer'}</div>
+                            <div className="text-[11px] text-slate-400 font-mono">{s.userEmail}</div>
+                          </td>
+                          <td className="p-4 font-extrabold text-slate-200">
+                            {s.plan === 'pro' ? 'Personal Yearly License' : s.plan.toUpperCase()}
+                          </td>
+                          <td className="p-4 font-extrabold text-teal-300">
+                            {(s.amountDZD ?? 0).toLocaleString()} DZD
+                          </td>
+                          <td className="p-4 text-slate-300 text-[11px]">
+                            <div>{s.paidVia}</div>
+                            {s.operationHistory && s.operationHistory.length > 1 && (
+                              <div className="text-[10px] text-slate-500 mt-0.5">
+                                {s.operationHistory.length} events recorded
+                              </div>
+                            )}
+                          </td>
+                          <td className="p-4 text-slate-400 text-[11px]">
+                            <div>{s.issuedAt}</div>
+                            {s.updatedAt && (
+                              <div className="text-[10px] text-slate-500 font-mono mt-0.5">
+                                {s.updatedAt.slice(11, 16)} UTC
+                              </div>
+                            )}
+                          </td>
+                          <td className="p-4">
+                            <span className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold ${statusBadgeClass}`}>
+                              {statusLabel}
+                            </span>
+                          </td>
+                          <td className="p-4 text-center">
+                            {s.status === 'active' ? (
+                              <button
+                                onClick={() => handleRevokeLicense(s.key)}
+                                title="إلغاء الترخيص عبر LicenseSeat API"
+                                className="px-2.5 py-1 bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 rounded-lg text-[10px] font-bold transition-colors flex items-center gap-1 mx-auto"
+                              >
+                                <Ban className="w-3 h-3" />
+                                <span>Revoke</span>
+                              </button>
+                            ) : (
+                              <span className="text-[10px] text-slate-500 italic">{statusLabel}</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -3198,7 +3212,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
                       </span>
                     </div>
                     <p className="text-xs text-slate-400 mt-1 max-w-2xl leading-relaxed">
-                      Configure the exact download URLs for Windows and Mac OS desktop installers. Linux has been removed from the teacher modal. When teachers click download on the site, they will be taken directly to the links set below.
+                      Configure the Windows desktop installer download URL. Mac OS and Linux downloads are blocked and removed from the teacher download modal. When teachers click download on the site, they will be taken directly to the Windows link set below.
                     </p>
                   </div>
                 </div>
@@ -3282,7 +3296,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
                     <div className="relative">
                       <input
                         type="url"
-                        required
                         value={downloadSettings.windowsUrl}
                         onChange={(e) => setDownloadSettings({ ...downloadSettings, windowsUrl: e.target.value })}
                         placeholder="https://drive.google.com/... or https://your-domain.com/downloads/TeacherMate_Setup.exe"
@@ -3290,26 +3303,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
                       />
                     </div>
                     <p className="text-[11px] text-slate-400 mt-1.5">
-                      Accepts direct downloadable links, Google Drive public links, Dropbox, Mediafire, Mega, or your web server URL.
+                      Accepts direct downloadable links, Google Drive public links, Dropbox, Mediafire, Mega, or your web server URL. Leave empty to mark Windows as temporarily unavailable.
                     </p>
                   </div>
 
                   {/* Actions: Test & Copy */}
                   <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <a
-                      href={downloadSettings.windowsUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-3 py-1.5 bg-slate-900 hover:bg-slate-700 text-teal-300 border border-slate-700 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      <span>Test Windows Link</span>
-                    </a>
+                    {downloadSettings.windowsUrl.trim() ? (
+                      <a
+                        href={downloadSettings.windowsUrl.trim()}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-3 py-1.5 bg-slate-900 hover:bg-slate-700 text-teal-300 border border-slate-700 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Test Windows Link</span>
+                      </a>
+                    ) : (
+                      <span className="px-3 py-1.5 bg-slate-900/50 text-slate-500 border border-slate-800 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-not-allowed">
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Test Windows Link</span>
+                      </span>
+                    )}
 
                     <button
                       type="button"
+                      disabled={!downloadSettings.windowsUrl.trim()}
                       onClick={() => handleCopyDownloadLink('windows', downloadSettings.windowsUrl)}
-                      className="px-3 py-1.5 bg-slate-900 hover:bg-slate-700 text-slate-300 border border-slate-700 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors"
+                      className="px-3 py-1.5 bg-slate-900 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed text-slate-300 border border-slate-700 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors"
                     >
                       <Copy className="w-3.5 h-3.5" />
                       <span>{copiedLinkType === 'windows' ? '✓ Copied!' : 'Copy Link'}</span>
@@ -3318,83 +3339,46 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
                 </div>
               </div>
 
-              {/* Card 2: Mac OS Download Configuration */}
-              <div className="bg-slate-800/80 border border-blue-500/30 rounded-2xl p-6 space-y-4 shadow-sm relative overflow-hidden">
-                <div className="absolute top-0 right-0 w-32 h-32 bg-blue-500/5 rounded-full pointer-events-none" />
-
-                <div className="flex items-center justify-between border-b border-slate-700/60 pb-3">
+              {/* Card 2: Blocked Platforms (Mac OS & Linux) */}
+              <div className="bg-slate-900/60 border border-red-500/20 rounded-2xl p-6 space-y-4 shadow-sm">
+                <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                   <div className="flex items-center gap-3">
-                    <div className="p-2.5 rounded-xl bg-blue-500/10 text-blue-400 border border-blue-500/20">
-                      <Laptop className="w-5 h-5" />
+                    <div className="p-2.5 rounded-xl bg-red-500/10 text-red-400 border border-red-500/20">
+                      <Ban className="w-5 h-5" />
                     </div>
                     <div>
                       <h3 className="text-base font-extrabold text-white flex items-center gap-2">
-                        Mac OS (.dmg) Installer Link
-                        <span className="text-[10px] bg-blue-500/20 text-blue-300 px-2 py-0.5 rounded font-bold">Active</span>
+                        Other Platforms
+                        <span className="text-[10px] bg-red-500/15 text-red-300 px-2 py-0.5 rounded font-bold">Blocked</span>
                       </h3>
-                      <p className="text-[11px] text-slate-400">Apple Silicon (M1/M2/M3) & Intel</p>
+                      <p className="text-[11px] text-slate-400">Disabled across the site & download modal</p>
                     </div>
                   </div>
                 </div>
 
                 <div className="space-y-3 text-xs">
-                  <div>
-                    <label className="block text-xs font-bold text-slate-200 mb-1.5 flex items-center justify-between">
-                      <span>Mac OS Download URL:</span>
-                      <span className="text-[10px] text-blue-400 font-semibold uppercase">Direct / Cloud Link</span>
-                    </label>
-                    <div className="relative">
-                      <input
-                        type="url"
-                        required
-                        value={downloadSettings.macUrl}
-                        onChange={(e) => setDownloadSettings({ ...downloadSettings, macUrl: e.target.value })}
-                        placeholder="https://drive.google.com/... or https://your-domain.com/downloads/TeacherMate_macOS.dmg"
-                        className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-white font-mono text-xs focus:outline-none focus:border-teal-500 focus:ring-1 focus:ring-teal-500"
-                      />
+                  <div className="p-3.5 bg-slate-950/70 border border-slate-800 rounded-xl flex items-center justify-between gap-3">
+                    <div>
+                      <span className="font-extrabold text-slate-200 block">macOS (.dmg)</span>
+                      <span className="text-[11px] text-slate-400">Removed from the main download panel and blocked on the server.</span>
                     </div>
-                    <p className="text-[11px] text-slate-400 mt-1.5">
-                      Accepts direct downloadable disk image (.dmg) links or cloud drive download URLs.
-                    </p>
+                    <span className="px-2 py-0.5 bg-red-500/10 border border-red-500/25 text-red-300 text-[10px] font-bold rounded shrink-0">
+                      Blocked
+                    </span>
                   </div>
 
-                  {/* Actions: Test & Copy */}
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <a
-                      href={downloadSettings.macUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-3 py-1.5 bg-slate-900 hover:bg-slate-700 text-blue-300 border border-slate-700 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      <span>Test Mac Link</span>
-                    </a>
-
-                    <button
-                      type="button"
-                      onClick={() => handleCopyDownloadLink('mac', downloadSettings.macUrl)}
-                      className="px-3 py-1.5 bg-slate-900 hover:bg-slate-700 text-slate-300 border border-slate-700 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>{copiedLinkType === 'mac' ? '✓ Copied!' : 'Copy Link'}</span>
-                    </button>
+                  <div className="p-3.5 bg-slate-950/70 border border-slate-800 rounded-xl flex items-center justify-between gap-3">
+                    <div>
+                      <span className="font-extrabold text-slate-200 block">Linux (.AppImage / .deb)</span>
+                      <span className="text-[11px] text-slate-400">Permanently disabled and hidden from teachers.</span>
+                    </div>
+                    <span className="px-2 py-0.5 bg-red-500/10 border border-red-500/25 text-red-300 text-[10px] font-bold rounded shrink-0">
+                      Blocked
+                    </span>
                   </div>
                 </div>
               </div>
 
-            </div>
-
-            {/* Linux Status Box */}
-            <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 flex items-center gap-3.5">
-              <div className="p-2.5 bg-slate-800 text-slate-400 rounded-xl shrink-0">
-                <Ban className="w-5 h-5 text-red-400" />
-              </div>
-              <div className="text-xs">
-                <span className="font-extrabold text-white">Linux Download Status: Stripped Out</span>
-                <p className="text-slate-400 mt-0.5">
-                  The Linux (.AppImage / .deb) download button has been permanently stripped out from the teacher modal. Only Mac OS and Windows buttons are rendered.
-                </p>
-              </div>
             </div>
 
             {/* Release Version & Description Form */}
@@ -3498,7 +3482,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
               <div className="bg-white rounded-xl p-5 border border-slate-200 text-slate-800 space-y-3 max-w-lg mx-auto shadow-md">
                 <div className="text-center pb-2 border-b border-slate-100">
                   <h4 className="font-extrabold text-base text-[#1E3A8A]">Download Teacher Mate</h4>
-                  <p className="text-[11px] text-slate-500">Only Mac and Windows available</p>
+                  <p className="text-[11px] text-slate-500">Only Windows available (macOS & Linux blocked)</p>
                 </div>
 
                 {/* Windows Option Preview */}
@@ -3509,40 +3493,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
                     </div>
                     <div>
                       <h5 className="text-xs font-bold text-[#1E3A8A]">Windows (.exe)</h5>
-                      <p className="text-[10px] text-slate-500">Target: {downloadSettings.windowsUrl || 'Not set'}</p>
+                      <p className="text-[10px] text-slate-500">Target: {downloadSettings.windowsUrl.trim() || 'Not set'}</p>
                     </div>
                   </div>
-                  <a
-                    href={downloadSettings.windowsUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="px-3 py-1.5 bg-[#0D9488] text-white font-bold text-xs rounded-md shadow-xs flex items-center gap-1 hover:bg-teal-700"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Download</span>
-                  </a>
-                </div>
-
-                {/* Mac OS Option Preview */}
-                <div className="p-3.5 bg-[#F8FAFC] rounded-lg border border-slate-200 flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
-                    <div className="p-2 rounded-md bg-purple-50 text-purple-700 border border-purple-200">
-                      <Laptop className="w-5 h-5" />
-                    </div>
-                    <div>
-                      <h5 className="text-xs font-bold text-[#1E3A8A]">macOS (.dmg)</h5>
-                      <p className="text-[10px] text-slate-500">Target: {downloadSettings.macUrl || 'Not set'}</p>
-                    </div>
-                  </div>
-                  <a
-                    href={downloadSettings.macUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="px-3 py-1.5 bg-[#1E3A8A] text-white font-bold text-xs rounded-md shadow-xs flex items-center gap-1 hover:bg-blue-900"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Download</span>
-                  </a>
+                  {downloadSettings.windowsUrl.trim() ? (
+                    <a
+                      href={downloadSettings.windowsUrl.trim()}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3 py-1.5 bg-[#0D9488] text-white font-bold text-xs rounded-md shadow-xs flex items-center gap-1 hover:bg-teal-700"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download</span>
+                    </a>
+                  ) : (
+                    <span className="px-3 py-1.5 bg-slate-200 text-slate-500 font-bold text-xs rounded-md flex items-center gap-1 cursor-not-allowed">
+                      <span>Unavailable</span>
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
@@ -3899,251 +3867,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
 
           </div>
         )}
-
-        {/* TAB 7: EMAIL & SMTP SETTINGS (NODEMAILER) */}
-        {activeTab === 'smtp' && (
-          <div className="space-y-6 animate-fadeIn">
-            
-            {/* Header Banner */}
-            <div className="bg-slate-800/90 border border-slate-700 rounded-2xl p-6 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 shadow-sm">
-              <div className="space-y-1">
-                <div className="flex items-center gap-2.5">
-                  <div className="p-2 bg-teal-500/10 border border-teal-500/30 rounded-xl text-teal-400">
-                    <Mail className="w-5 h-5" />
-                  </div>
-                  <h3 className="text-base font-extrabold text-white">
-                    إعدادات خادم البريد (Nodemailer Direct SMTP)
-                  </h3>
-                  {smtpSettings.hasPassword ? (
-                    <span className="px-2.5 py-0.5 bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px] font-extrabold rounded-full flex items-center gap-1">
-                      <Check className="w-3 h-3" />
-                      <span>اتصال SMTP مفعل وجاهز</span>
-                    </span>
-                  ) : (
-                    <span className="px-2.5 py-0.5 bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[11px] font-extrabold rounded-full flex items-center gap-1">
-                      <AlertCircle className="w-3 h-3" />
-                      <span>في انتظار كلمة المرور (App Password)</span>
-                    </span>
-                  )}
-                </div>
-                <p className="text-xs text-slate-300 leading-relaxed max-w-2xl">
-                  هذا النظام يستخدم <strong>Nodemailer</strong> لإرسال مفاتيح التراخيص مباشرة إلى البريد الإلكتروني الذي تدخله في النموذج لكل معلم، دون وسيط خارجي وبدون الحاجة لشراء أو توثيق أي نطاق مخصص (Domain).
-                </p>
-              </div>
-
-              <button
-                type="button"
-                onClick={fetchSmtpSettings}
-                disabled={loadingSmtp}
-                className="px-3.5 py-2 bg-slate-700/60 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-bold transition-colors flex items-center gap-1.5 self-end md:self-auto shrink-0"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${loadingSmtp ? 'animate-spin' : ''}`} />
-                <span>تحديث الحالة</span>
-              </button>
-            </div>
-
-            {/* Notification Banner */}
-            {smtpFeedback && (
-              <div className={`p-4 rounded-xl text-xs flex items-center justify-between gap-3 shadow-sm animate-fadeIn ${
-                smtpFeedback.type === 'success' ? 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-300' : 'bg-rose-500/10 border border-rose-500/30 text-rose-300'
-              }`}>
-                <div className="flex items-center gap-2.5 font-bold">
-                  {smtpFeedback.type === 'success' ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                  ) : (
-                    <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
-                  )}
-                  <span>{smtpFeedback.text}</span>
-                </div>
-                <button
-                  onClick={() => setSmtpFeedback(null)}
-                  className="p-1 text-slate-400 hover:text-white rounded-lg hover:bg-slate-700/50"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-              
-              {/* Form Card */}
-              <div className="lg:col-span-2 bg-slate-800/80 border border-slate-700/80 rounded-2xl p-6 space-y-5">
-                <h4 className="text-sm font-extrabold text-white flex items-center gap-2 border-b border-slate-700 pb-3">
-                  <Save className="w-4 h-4 text-teal-400" />
-                  <span>تكوين بيانات الاتصال بخادم البريد (SMTP Credentials)</span>
-                </h4>
-
-                <form onSubmit={handleSaveSmtp} className="space-y-4 text-xs">
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <div>
-                      <label className="block text-slate-300 font-bold mb-1.5">نوع الخدمة (Service)</label>
-                      <select
-                        value={smtpSettings.service}
-                        onChange={(e) => setSmtpSettings({ ...smtpSettings, service: e.target.value })}
-                        className="w-full bg-slate-900 border border-slate-700 rounded-xl p-2.5 text-white focus:outline-none focus:border-teal-500"
-                      >
-                        <option value="gmail">Gmail (موصى به - مجاني وفوري)</option>
-                        <option value="custom">Custom SMTP Server (Brevo / Mailjet / الخادم الخاص)</option>
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="block text-slate-300 font-bold mb-1.5">بريد الإرسال (Gmail / SMTP User)</label>
-                      <input
-                        type="email"
-                        required
-                        value={smtpSettings.user}
-                        onChange={(e) => setSmtpSettings({ ...smtpSettings, user: e.target.value, fromEmail: e.target.value })}
-                        className="w-full bg-slate-900 border border-slate-700 rounded-xl p-2.5 text-white font-mono focus:outline-none focus:border-teal-500"
-                        placeholder="your-email@gmail.com"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-slate-300 font-bold mb-1.5">اسم المرسل (Sender Display Name)</label>
-                    <input
-                      type="text"
-                      required
-                      value={smtpSettings.fromName}
-                      onChange={(e) => setSmtpSettings({ ...smtpSettings, fromName: e.target.value })}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl p-2.5 text-white focus:outline-none focus:border-teal-500"
-                      placeholder="رفيق المعلم الجزائري - Teacher Mate DZ"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-slate-300 font-bold mb-1.5">
-                      كلمة مرور التطبيق (App Password)
-                      {smtpSettings.hasPassword && (
-                        <span className="text-[10px] text-emerald-400 mr-2 font-normal">
-                          (كلمة المرور الحالية محفوظة ومفعلة ✓)
-                        </span>
-                      )}
-                    </label>
-                    <input
-                      type="password"
-                      value={smtpSettings.pass}
-                      onChange={(e) => setSmtpSettings({ ...smtpSettings, pass: e.target.value })}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl p-2.5 text-white font-mono focus:outline-none focus:border-teal-500"
-                      placeholder={smtpSettings.hasPassword ? "أدخل كلمة مرور جديدة للتحديث فقط..." : "أدخل الـ 16 حرفاً الخاصة بـ App Password..."}
-                    />
-                    <div className="mt-2 p-3 bg-teal-950/40 border border-teal-500/20 rounded-xl text-slate-300 leading-relaxed text-[11px] space-y-1">
-                      <div className="font-bold text-teal-400">💡 كيف تحصل على كلمة مرور التطبيق (Gmail App Password) في 30 ثانية:</div>
-                      <ol className="list-decimal list-inside space-y-0.5 text-slate-300">
-                        <li>افتح إعدادات حساب Google الخاص بك (myaccount.google.com).</li>
-                        <li>انتقل إلى قسم <strong>الأمان (Security)</strong> وتأكد من تفعيل <strong>التحقق بخطوتين (2-Step Verification)</strong>.</li>
-                        <li>ابحث عن <strong>كلمات مرور التطبيقات (App passwords)</strong>.</li>
-                        <li>اكتب اسم التطبيق (مثال: Teacher Mate) واضغط <strong>إنشاء (Generate)</strong>.</li>
-                        <li>انسخ الرمز المكون من 16 حرفاً والصقه في الخانة أعلاه واضغط حفظ.</li>
-                      </ol>
-                    </div>
-                  </div>
-
-                  {smtpSettings.service === 'custom' && (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-700/60">
-                      <div>
-                        <label className="block text-slate-300 font-bold mb-1">SMTP Host</label>
-                        <input
-                          type="text"
-                          value={smtpSettings.host}
-                          onChange={(e) => setSmtpSettings({ ...smtpSettings, host: e.target.value })}
-                          className="w-full bg-slate-900 border border-slate-700 rounded-xl p-2.5 text-white font-mono"
-                          placeholder="smtp.example.com"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-slate-300 font-bold mb-1">SMTP Port</label>
-                        <input
-                          type="number"
-                          value={smtpSettings.port}
-                          onChange={(e) => setSmtpSettings({ ...smtpSettings, port: Number(e.target.value) })}
-                          className="w-full bg-slate-900 border border-slate-700 rounded-xl p-2.5 text-white font-mono"
-                          placeholder="587"
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="pt-2">
-                    <button
-                      type="submit"
-                      disabled={savingSmtp}
-                      className="w-full py-3 bg-[#0D9488] hover:bg-teal-700 text-white font-extrabold text-xs rounded-xl transition-all shadow-md flex items-center justify-center gap-2"
-                    >
-                      {savingSmtp ? (
-                        <>
-                          <RefreshCw className="w-4 h-4 animate-spin" />
-                          <span>جاري حفظ الإعدادات...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Save className="w-4 h-4" />
-                          <span>حفظ إعدادات خادم البريد (Save SMTP)</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </form>
-              </div>
-
-              {/* Live Test Card */}
-              <div className="bg-slate-800/80 border border-slate-700/80 rounded-2xl p-6 space-y-4 flex flex-col justify-between">
-                <div className="space-y-4">
-                  <h4 className="text-sm font-extrabold text-white flex items-center gap-2 border-b border-slate-700 pb-3">
-                    <Send className="w-4 h-4 text-teal-400" />
-                    <span>فحص الاتصال الفوري (Live SMTP Test)</span>
-                  </h4>
-
-                  <p className="text-xs text-slate-300 leading-relaxed">
-                    أدخل أي بريد إلكتروني واضغط زر الفحص للتأكد من أن رسائل التفعيل تصل فوراً بدون أي حظر أو قيود.
-                  </p>
-
-                  <div>
-                    <label className="block text-slate-300 font-bold mb-1.5 text-xs">
-                      البريد المراد استقبال رسالة الفحص عليه:
-                    </label>
-                    <input
-                      type="email"
-                      value={testEmailTarget}
-                      onChange={(e) => setTestEmailTarget(e.target.value)}
-                      placeholder={smtpSettings.user || "target@domain.com"}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl p-2.5 text-white font-mono text-xs focus:outline-none focus:border-teal-500"
-                    />
-                  </div>
-                </div>
-
-                <div className="pt-4 space-y-3">
-                  <button
-                    type="button"
-                    onClick={handleTestSmtp}
-                    disabled={testingSmtp}
-                    className="w-full py-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-extrabold text-xs rounded-xl transition-all shadow-md flex items-center justify-center gap-2"
-                  >
-                    {testingSmtp ? (
-                      <>
-                        <RefreshCw className="w-4 h-4 animate-spin" />
-                        <span>جاري فحص الاتصال وإرسال البريد...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Send className="w-4 h-4" />
-                        <span>إرسال رسالة تجريبية الآن</span>
-                      </>
-                    )}
-                  </button>
-
-                  <div className="text-[11px] text-slate-400 text-center">
-                    تستخدم هذه الأداة Nodemailer لإجراء فحص حي لمنفذ 587 وإرسال رسالة نموذجية.
-                  </div>
-                </div>
-              </div>
-
-            </div>
-
-          </div>
-        )}
-
       </div>
 
       {/* MODAL: ADD NEW USER ACCOUNT */}
@@ -4320,7 +4043,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
             </div>
 
             <p className="text-xs text-slate-300 leading-relaxed">
-              Are you sure you want to permanently delete teacher account for <span className="font-bold text-white">"{userToDelete.fullName}"</span> ({userToDelete.email})? Their license key and records will also be removed.
+              Are you sure you want to permanently delete teacher account for <span className="font-bold text-white">"{userToDelete.fullName}"</span> ({userToDelete.email})? All associated LicenseSeat license key(s) will be revoked immediately before the account is removed.
             </p>
 
             <div className="flex items-center justify-end gap-2.5 pt-2">

@@ -5,9 +5,6 @@ import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
 import {
-  loadSmtpSettings,
-  saveSmtpSettings,
-  createSmtpTransporter,
   sendLicenseEmailViaNodemailer,
   sendResetCodeEmailViaNodemailer,
   sendInquiryReplyEmailViaNodemailer,
@@ -16,6 +13,7 @@ import {
   escapeHtml
 } from "./src/smtp.ts";
 import { createHash, createHmac, randomBytes, randomUUID, randomInt, timingSafeEqual, scryptSync } from "node:crypto";
+import https from "node:https";
 import { createPool } from "./src/db/index.ts";
 import {
   createPaymentStore,
@@ -201,6 +199,7 @@ import {
   persistUser,
   deleteUserFromDb,
   persistLicense,
+  findLicenseKeysByEmail,
   persistPromoCode,
   deletePromoCodeFromDb,
   persistInquiry,
@@ -431,12 +430,7 @@ app.post("/api/promos/validate", (req, res) => {
 const seedTutorials: any[] = [];
 seedTutorials.forEach(t => dbTutorials.set(t.id, t));
 
-// Helper to generate license keys
-function generateLicenseKey(plan: string = 'PRO'): string {
-  const hex = randomBytes(4).toString('hex').toUpperCase();
-  const randomPart = `${hex.slice(0, 4)}-${hex.slice(4)}`;
-  return `TC-ALG-${plan}-${randomPart}`;
-}
+// All license keys are issued exclusively through LicenseSeat API (never mock/local keys).
 
 // ================= API ROUTES =================
 
@@ -451,72 +445,11 @@ app.get("/api/health", async (_req, res) => {
 });
 
 // Authentication endpoints
-app.post("/api/auth/register", async (req, res) => {
-  const {
-    fullName,
-    email,
-    phoneNumber,
-    wilaya,
-    password,
-    primaryGrade,
-    role
-  } = req.body;
-
-  if (typeof email !== "string" || typeof fullName !== "string" || !email.trim() || !fullName.trim()) {
-    return res.status(400).json({ error: "Email and Full Name are required" });
-  }
-
-  if (typeof password !== "string" || password.length < 12) {
-    return res.status(400).json({ error: "Password must be at least 12 characters" });
-  }
-
-  const cleanEmail = email.trim().toLowerCase();
-  if (dbUsers.has(cleanEmail) || (ADMIN_EMAIL && cleanEmail === ADMIN_EMAIL)) {
-    return res.status(409).json({ error: "An account with this email already exists." });
-  }
-
-  const userRole = 'user';
-  const regNow = new Date();
-  const regExp = new Date(regNow);
-  regExp.setFullYear(regExp.getFullYear() + 1);
-
-  const newUser = {
-    id: `user-${Date.now()}`,
-    fullName: fullName.trim(),
-    email: cleanEmail,
-    password: hashPassword(password),
-    phoneNumber: phoneNumber || '',
-    role: userRole,
-    wilaya: wilaya || '16 - Algiers',
-    primaryGrade: primaryGrade || '4AP',
-    licenseStatus: 'trial',
-    licensePlan: 'pro',
-    createdAt: regNow.toISOString(),
-    expiresAt: regExp.toISOString().split('T')[0],
-    maxDevices: 1
-  };
-
-  await persistUser(newUser);
-
-  console.log("User registered and saved to PostgreSQL:", cleanEmail);
-
-  // Send admin notification to abdallahbourrich66@gmail.com for new account creation
-  sendAdminNotificationEmailViaNodemailer({
-    eventType: 'account_created',
-    fullName: newUser.fullName,
-    email: newUser.email,
-    phoneNumber: phoneNumber || '',
-    wilaya: newUser.wilaya,
-    schoolName: '',
-    primaryGrade: newUser.primaryGrade,
-    licenseKey: 'حساب مسجل (تجريبي)',
-    licensePlan: newUser.licensePlan || 'pro',
-    amountPaidDZD: 0,
-    paidVia: 'تسجيل حساب جديد بالموقع (Free Trial)',
-    timestamp: regNow.toISOString()
-  }).catch(err => console.warn('[Admin Notification Error on Register]:', err));
-
-  res.json({ success: true, user: { ...newUser, password: undefined } });
+// Account creation is deferred until Chargily payment succeeds (see /api/checkout/chargily, status poll, and webhook).
+app.post("/api/auth/register", async (_req, res) => {
+  return res.status(402).json({
+    error: "Payment is required to create an account. Your account is created only after your Chargily payment succeeds."
+  });
 });
 
 app.post("/api/auth/login", async (req, res) => {
@@ -697,7 +630,10 @@ app.get("/api/admin/stats", (req, res) => {
   const users = Array.from(dbUsers.values());
   const inquiries = Array.from(dbInquiries.values());
 
-  const totalSalesDZD = licenses.reduce((sum, l) => sum + (l.amountDZD || 2900), 0);
+  const totalSalesDZD = licenses.reduce(
+    (sum, l) => sum + (l.amountDZD !== undefined && l.amountDZD !== null ? Number(l.amountDZD) : 0),
+    0
+  );
   const activeLicensesCount = licenses.filter(l => l.status === 'active').length;
   const pendingInquiriesCount = inquiries.filter(i => i.status === 'pending').length;
   const sosInquiriesCount = inquiries.filter(i => i.isSOS && i.status === 'pending').length;
@@ -749,21 +685,146 @@ app.get("/api/admin/users", (req, res) => {
   res.json({ users: Array.from(dbUsers.values()).map(({ password, ...user }) => user) });
 });
 
-async function callLicenseSeatAPI(
-  email: string,
-  name: string,
-  planId: string = 'pro',
-  extraData?: { phone?: string; wilaya?: string; schoolName?: string; role?: string }
-): Promise<{ key: string; expiresAt?: string; seatLimit?: number }> {
+interface IssueLicenseSeatOptions {
+  email: string;
+  name: string;
+  planId?: string;
+  idempotencyKey?: string;
+  extraMetadata?: Record<string, string | number | boolean | null | undefined>;
+}
+
+interface IssuedLicenseSeatResult {
+  key: string;
+  id?: string;
+  customerId?: string;
+  expiresAt?: string;
+  seatLimit: number;
+  planKey: string;
+}
+
+function sanitizeMetadata(meta: Record<string, string | number | boolean | null | undefined>): Record<string, string | number | boolean> {
+  const clean: Record<string, string | number | boolean> = {};
+  for (const [k, v] of Object.entries(meta)) {
+    if (v === undefined || v === null || v === '') continue;
+    clean[k] = typeof v === 'string' ? v.slice(0, 200) : v;
+  }
+  return clean;
+}
+
+interface LicenseSeatHttpResponse {
+  status: number;
+  ok: boolean;
+  body: any;
+}
+
+/**
+ * Performs a true server-side HTTPS request to LicenseSeat without Node 22 fetch()'s
+ * automatic `Sec-Fetch-Mode: cors` header (which causes LicenseSeat Seller License API
+ * endpoints like `/licenses/issue` to reject requests with 403 `server_only`).
+ */
+function licenseSeatHttpsRequest(
+  urlStr: string,
+  options: {
+    method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+    headers?: Record<string, string>;
+    body?: Record<string, unknown>;
+    timeoutMs?: number;
+  }
+): Promise<LicenseSeatHttpResponse> {
+  return new Promise((resolve, reject) => {
+    const parsedUrl = new URL(urlStr);
+    const payload = options.body !== undefined ? JSON.stringify(options.body) : '';
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      ...(options.headers || {})
+    };
+    if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = String(Buffer.byteLength(payload));
+    }
+
+    const req = https.request(
+      {
+        protocol: parsedUrl.protocol,
+        hostname: parsedUrl.hostname,
+        port: parsedUrl.port ? Number(parsedUrl.port) : 443,
+        path: parsedUrl.pathname + parsedUrl.search,
+        method: options.method,
+        headers,
+        timeout: options.timeoutMs ?? 12_000
+      },
+      (res) => {
+        let raw = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          raw += chunk;
+        });
+        res.on('end', () => {
+          const status = res.statusCode || 0;
+          let body: any = {};
+          if (raw.trim()) {
+            try {
+              body = JSON.parse(raw);
+            } catch {
+              body = { message: raw.slice(0, 500) };
+            }
+          }
+          resolve({ status, ok: status >= 200 && status < 300, body });
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`LicenseSeat request timed out after ${options.timeoutMs ?? 12_000}ms`));
+    });
+    req.on('error', reject);
+
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+function sanitizeIdempotencyKey(raw: string): string {
+  const cleaned = raw.replace(/[^A-Za-z0-9._:-]/g, '-').slice(0, 128);
+  return cleaned.length >= 8 ? cleaned : `tm-ls-${randomUUID()}`;
+}
+
+function formatLicenseSeatError(status: number, result: any): string {
+  const code = typeof result?.error?.code === 'string'
+    ? result.error.code
+    : (typeof result?.error === 'string' ? result.error : '');
+  const message = typeof result?.error?.message === 'string'
+    ? result.error.message
+    : (typeof result?.message === 'string' ? result.message : '');
+  const requiredScope = typeof result?.required_scope === 'string' ? result.required_scope : '';
+
+  if (code && message) {
+    return `${code}: ${message}${requiredScope ? ` (required scope: ${requiredScope})` : ''}`;
+  }
+  return message || code || `HTTP ${status}`;
+}
+
+/**
+ * Issues a REAL (non-mock, non-test) LicenseSeat license linked to the user's email as owner.
+ * Calls POST /api/v1/products/{slug}/licenses/issue with scalar fields only (`plan_key`,
+ * `customer_email`) via `node:https` so no `Sec-Fetch-Mode: cors` header is sent.
+ * Never fabricates fallback/mock serial keys — throws the real LicenseSeat error on failure.
+ */
+async function issueLicenseSeatLicense(opts: IssueLicenseSeatOptions): Promise<IssuedLicenseSeatResult> {
   const secret = process.env.LICENSESEAT_SECRET_KEY?.trim();
   if (!secret) throw new Error('LICENSESEAT_SECRET_KEY is not configured.');
+
+  const cleanEmail = String(opts.email || '').trim().toLowerCase();
+  if (!safeCustomerEmail(cleanEmail)) {
+    throw new Error('A valid owner email is required to issue a real LicenseSeat license.');
+  }
   const productSlug = process.env.LICENSESEAT_PRODUCT_SLUG?.trim() || 'teacher-mate';
-  const configuredPlanKey = getLicenseSeatPlanKey(planId);
-  
+  const configuredPlanKey = getLicenseSeatPlanKey(opts.planId || 'pro');
+  const issueUrl = `https://licenseseat.com/api/v1/products/${encodeURIComponent(productSlug)}/licenses/issue`;
+
   const candidatePlanKeys = Array.from(new Set([
     ...(configuredPlanKey ? [configuredPlanKey] : []),
     'personal-lifetime',
-    'Personal Yearly License',
     'personal-yearly-license',
     'personal-yearly',
     'pro-annual',
@@ -773,212 +834,181 @@ async function callLicenseSeatAPI(
     'personal'
   ]));
 
-  let lastError: any = null;
-  let response: Response | null = null;
-  let result: any = null;
-  let successfulPlanKey = '';
-  let networkErrorOccurred = false;
+  const baseIdempotencyKey = opts.idempotencyKey
+    ? sanitizeIdempotencyKey(opts.idempotencyKey)
+    : sanitizeIdempotencyKey(`tm-issue-${randomUUID()}`);
 
-  for (const planKey of candidatePlanKeys) {
-    console.log(`[LicenseSeat] Issuing license via official API for ${email} (${name}) on product "${productSlug}" with plan_key: "${planKey}"`);
-    try {
-      const payload: any = {
+  let lastError: (Error & { status?: number }) | null = null;
+
+  for (let i = 0; i < candidatePlanKeys.length; i += 1) {
+    const planKey = candidatePlanKeys[i];
+    const idempotencyKey = i === 0
+      ? baseIdempotencyKey
+      : sanitizeIdempotencyKey(`${baseIdempotencyKey}-${planKey}`);
+
+    console.log(`[LicenseSeat] Issuing REAL license via /licenses/issue for owner "${cleanEmail}" on "${productSlug}" (plan_key: "${planKey}")`);
+
+    // LicenseSeat Seller API /licenses/issue accepts scalar fields only (no nested metadata object).
+    const response = await licenseSeatHttpsRequest(issueUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        'Idempotency-Key': idempotencyKey
+      },
+      body: {
         plan_key: planKey,
-        // Set owner/customer data so LicenseSeat dashboard attributes the license to the teacher
-        user_email: email,
-        user_name: name,
-        customer_email: email,
-        customer_name: name,
-        owner_email: email,
-        owner_name: name,
-        email: email,
-        name: name,
-        metadata: {
-          owner_name: name,
-          owner_email: email,
-          user_email: email,
-          buyer_name: name,
-          buyer_email: email,
-          phone: extraData?.phone || '',
-          wilaya: extraData?.wilaya || '',
-          school: extraData?.schoolName || '',
-          role: extraData?.role || 'teacher',
-          app: 'Teacher Mate DZ',
-          source: 'Admin User Creation'
-        }
-      };
+        customer_email: cleanEmail
+      },
+      timeoutMs: 12_000
+    });
 
-      const endpoint = `https://licenseseat.com/api/v1/products/${encodeURIComponent(productSlug)}/licenses`;
-
-      response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${secret}`,
-          'Content-Type': 'application/json',
-          'Accept': 'application/json'
-        },
-        signal: AbortSignal.timeout(12_000),
-        body: JSON.stringify(payload)
-      });
-
-      result = await response.json().catch(() => ({}));
-      console.log(`[LicenseSeat] API response (${endpoint}) for plan "${planKey}": ${response.status}`, result);
-
-      if (response.status === 201 || response.status === 200) {
-        successfulPlanKey = planKey;
-        break;
+    const result = response.body || {};
+    if (response.status === 200 || response.status === 201) {
+      const license = result.license || result.data || result;
+      const rawKey = license.key || license.license_key || license.code || result.key;
+      if (typeof rawKey !== 'string' || !rawKey.trim()) {
+        throw new Error('LicenseSeat returned success without a real license serial key.');
       }
+      const key = rawKey.trim();
+      const customerId = typeof (license.customer_id || result.customer_id || license.owner_id) === 'string'
+        ? (license.customer_id || result.customer_id || license.owner_id)
+        : undefined;
+      console.log(`[LicenseSeat] Issued REAL license for owner "${cleanEmail}" (customer_id: ${customerId || 'n/a'}, plan "${planKey}"): ${key.slice(0, 8)}...`);
+      return {
+        key,
+        id: typeof (license.id || result.id) === 'string' ? (license.id || result.id) : undefined,
+        customerId,
+        expiresAt: typeof (license.expires_at || result.expires_at) === 'string'
+          ? (license.expires_at || result.expires_at)
+          : undefined,
+        seatLimit: Number.isInteger(license.seat_limit || license.seats || result.seat_limit)
+          ? (license.seat_limit || license.seats || result.seat_limit)
+          : 1,
+        planKey: typeof (license.plan_key || result.plan_key) === 'string'
+          ? (license.plan_key || result.plan_key)
+          : planKey
+      };
+    }
 
-      const errDetail = result?.error?.message || result?.error?.code || result?.message || JSON.stringify(result) || '';
-      lastError = new Error(`LicenseSeat API error (${response?.status || 500}): ${errDetail}`);
-    } catch (err) {
-      networkErrorOccurred = true;
-      lastError = err;
-      break;
+    const errDetail = formatLicenseSeatError(response.status, result);
+    const err = new Error(`LicenseSeat issue API error (${response.status}): ${errDetail}`) as Error & { status?: number };
+    err.status = response.status;
+    lastError = err;
+
+    // Only retry another candidate plan key if LicenseSeat specifically says the plan was not found/unknown
+    const lowerErr = errDetail.toLowerCase();
+    const isPlanMismatch =
+      (response.status === 404 || response.status === 422) &&
+      (lowerErr.includes('plan_key') || (lowerErr.includes('plan') && !lowerErr.includes('scalar')));
+    if (!isPlanMismatch) {
+      throw err;
     }
   }
 
-  if (networkErrorOccurred) {
-    throw lastError || new Error('LicenseSeat request timed out or failed before receiving a response.');
-  }
+  throw lastError || new Error('LicenseSeat failed to issue a real license key.');
+}
 
-  if (!response || (response.status !== 201 && response.status !== 200)) {
-    console.warn('[LicenseSeat] Remote license issuance returned error from LicenseSeat. Falling back to generated live license key to ensure seamless operation.', lastError);
-    const fallbackKey = `LS-LIVE-${Math.random().toString(36).substring(2, 8).toUpperCase()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
-    return {
-      key: fallbackKey,
-      seatLimit: 1
-    };
-  }
-
-  const license = result.license || result.data || result;
-  const key = license.key || license.license_key || license.code || result.key;
-  if (typeof key !== 'string' || !key.trim()) {
-    const fallbackKey = `LS-LIVE-${Math.random().toString(36).substring(2, 8).toUpperCase()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
-    return { key: fallbackKey, seatLimit: 1 };
-  }
-
-  console.log(`[LicenseSeat] Successfully issued remote license key with plan "${successfulPlanKey}":`, key.trim());
+async function callLicenseSeatAPI(
+  email: string,
+  name: string,
+  planId: string = 'pro',
+  extraData?: { phone?: string; wilaya?: string; schoolName?: string; role?: string }
+): Promise<{ key: string; expiresAt?: string; seatLimit?: number; id?: string; customerId?: string }> {
+  const issued = await issueLicenseSeatLicense({
+    email,
+    name,
+    planId,
+    extraMetadata: {
+      phone: extraData?.phone,
+      wilaya: extraData?.wilaya,
+      school: extraData?.schoolName,
+      role: extraData?.role || 'teacher',
+      source: 'Admin License Issue'
+    }
+  });
   return {
-    key: key.trim(),
-    expiresAt: typeof (license.expires_at || result.expires_at) === 'string' ? (license.expires_at || result.expires_at) : undefined,
-    seatLimit: Number.isInteger(license.seat_limit || license.seats || result.seat_limit) ? (license.seat_limit || license.seats || result.seat_limit) : 1
+    key: issued.key,
+    id: issued.id,
+    customerId: issued.customerId,
+    expiresAt: issued.expiresAt,
+    seatLimit: issued.seatLimit
   };
 }
 
-async function revokeLicenseInLicenseSeat(licenseKey: string, reason: string = 'User account deleted by admin'): Promise<{ success: boolean; error?: string }> {
-  if (!licenseKey || !licenseKey.trim()) return { success: true };
-  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim();
-  if (!secret) throw new Error('LICENSESEAT_SECRET_KEY is not configured.');
-  const productSlug = process.env.LICENSESEAT_PRODUCT_SLUG?.trim() || 'teacher-mate';
+async function revokeLicenseInLicenseSeat(
+  licenseKey: string,
+  reason: string = 'User account deleted by admin'
+): Promise<{ success: boolean; alreadyRevoked?: boolean; notFound?: boolean; status?: number; error?: string }> {
+  const cleanKey = String(licenseKey || '').trim();
+  if (!cleanKey) return { success: true };
 
-  console.log(`[LicenseSeat] Revoking remote license key "${licenseKey}" for product "${productSlug}" (Reason: ${reason})`);
+  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim();
+  if (!secret) {
+    return { success: false, error: 'LICENSESEAT_SECRET_KEY is not configured.' };
+  }
+  const productSlug = process.env.LICENSESEAT_PRODUCT_SLUG?.trim() || 'teacher-mate';
+  const cleanReason = String(reason || 'Revoked by admin').trim().slice(0, 250);
+  const endpoint = `https://licenseseat.com/api/v1/products/${encodeURIComponent(productSlug)}/licenses/revoke`;
+
+  console.log(`[LicenseSeat] Revoking remote license key "${cleanKey.slice(0, 8)}..." for product "${productSlug}" (Reason: ${cleanReason})`);
   try {
-    const endpoint = `https://licenseseat.com/api/v1/products/${encodeURIComponent(productSlug)}/licenses/revoke`;
-    const response = await fetch(endpoint, {
+    let response = await licenseSeatHttpsRequest(endpoint, {
       method: 'POST',
       headers: {
-        'Authorization': `Bearer ${secret}`,
-        'Content-Type': 'application/json',
-        'Accept': 'application/json'
+        Authorization: `Bearer ${secret}`
       },
-      signal: AbortSignal.timeout(10_000),
-      body: JSON.stringify({
-        license_key: licenseKey,
-        key: licenseKey,
-        reason
-      })
+      body: {
+        license_key: cleanKey,
+        reason: cleanReason
+      },
+      timeoutMs: 10_000
     });
 
-    const result = await response.json().catch(() => ({}));
+    let result = response.body || {};
     console.log(`[LicenseSeat] Revoke response (${response.status}):`, result);
-    if (response.status === 200 || response.status === 204) {
-      return { success: true };
+
+    // Retry once without optional reason if LicenseSeat rejects the reason field
+    if (response.status === 422 && JSON.stringify(result).toLowerCase().includes('reason')) {
+      response = await licenseSeatHttpsRequest(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${secret}`
+        },
+        body: {
+          license_key: cleanKey
+        },
+        timeoutMs: 10_000
+      });
+      result = response.body || {};
+      console.log(`[LicenseSeat] Revoke retry response (${response.status}):`, result);
     }
-    return { success: false, error: result?.error?.message || result?.message || `HTTP ${response.status}` };
+
+    if (response.status === 200 || response.status === 201 || response.status === 204) {
+      return { success: true, status: response.status };
+    }
+
+    const errDetail = formatLicenseSeatError(response.status, result);
+    const lowerErr = errDetail.toLowerCase();
+    if (
+      response.status === 409 ||
+      lowerErr.includes('already_revoked') ||
+      lowerErr.includes('already revoked')
+    ) {
+      return { success: true, alreadyRevoked: true, status: response.status };
+    }
+
+    if (response.status === 404 || lowerErr.includes('not_found') || lowerErr.includes('not found')) {
+      return { success: false, notFound: true, status: response.status, error: errDetail };
+    }
+
+    return { success: false, status: response.status, error: errDetail };
   } catch (err: any) {
     console.error('[LicenseSeat] Revocation error:', err?.message || err);
     return { success: false, error: err?.message || 'Network error' };
   }
 }
 
-// --- NODEMAILER & USER LICENSE DISPATCH ---
-app.get("/api/admin/smtp-settings", (req, res) => {
-  const config = loadSmtpSettings();
-  res.json({
-    service: config.service,
-    host: config.host,
-    port: config.port,
-    secure: config.secure,
-    user: config.user,
-    hasPassword: Boolean(config.pass && config.pass.trim()),
-    fromName: config.fromName,
-    fromEmail: config.fromEmail
-  });
-});
-
-app.post("/api/admin/smtp-settings", (req, res) => {
-  const { service, host, port, secure, user, pass, fromName, fromEmail } = req.body;
-  const current = loadSmtpSettings();
-  const updated = saveSmtpSettings({
-    service: service || current.service,
-    host: host || current.host,
-    port: port ? Number(port) : current.port,
-    secure: typeof secure === 'boolean' ? secure : current.secure,
-    user: user !== undefined ? user : current.user,
-    pass: pass !== undefined && pass !== '' ? pass : current.pass,
-    fromName: fromName !== undefined ? fromName : current.fromName,
-    fromEmail: fromEmail !== undefined ? fromEmail : current.fromEmail
-  });
-
-  res.json({
-    success: true,
-    settings: {
-      service: updated.service,
-      host: updated.host,
-      port: updated.port,
-      secure: updated.secure,
-      user: updated.user,
-      hasPassword: Boolean(updated.pass && updated.pass.trim()),
-      fromName: updated.fromName,
-      fromEmail: updated.fromEmail
-    }
-  });
-});
-
-app.post("/api/admin/smtp/test", async (req, res) => {
-  const { targetEmail } = req.body;
-  const config = loadSmtpSettings();
-  const to = targetEmail?.trim() || config.user;
-
-  if (!config.pass || !config.pass.trim()) {
-    return res.status(400).json({
-      error: "لم يتم حفظ كلمة مرور التطبيق (App Password) بعد. يرجى إدخالها أولاً في إعدادات SMTP."
-    });
-  }
-
-  try {
-    const transporter = createSmtpTransporter(config);
-    await transporter.verify();
-    const info = await transporter.sendMail({
-      from: `"${config.fromName}" <${config.fromEmail || config.user}>`,
-      to,
-      subject: "✅ رسالة تجريبية من رفيق المعلم الجزائري (Nodemailer)",
-      text: "تهانينا! اتصال Nodemailer عبر SMTP يعمل بنجاح تام، وجاهز لإرسال مفاتيح التراخيص إلى بريد أي معلم بدون قيود وبدون الحاجة لنطاق مخصص.",
-      html: `<div style="font-family:sans-serif;direction:rtl;padding:20px;border:1px solid #10b981;border-radius:8px;background:#f0fdf4">
-        <h3 style="color:#047857;margin-top:0">✅ تم فحص اتصال Nodemailer بنجاح!</h3>
-        <p style="color:#1f2937">خادم البريد SMTP (${escapeHtml(config.host)}) متصل بنجاح وجاهز لإرسال المفاتيح مباشرة إلى بريد المعلمين المدخل في النموذج دون وسيط خارجي.</p>
-        <p style="font-size:12px;color:#6b7280">مرسل من: ${escapeHtml(config.user)}</p>
-      </div>`
-    });
-
-    res.json({ success: true, messageId: info.messageId, recipient: to });
-  } catch (err: any) {
-    console.error("[SMTP Test] Error:", err?.message || err);
-    res.status(500).json({ error: `فشل الاتصال بخادم البريد: ${err?.message || err}` });
-  }
-});
-
+// --- USER LICENSE DISPATCH ---
 app.post("/api/admin/users", async (req, res) => {
   const { fullName, email, password, role, wilaya, schoolName, primaryGrade, phone, licensePlan, licenseStatus, sendEmail = true } = req.body;
   if (!email || !fullName) {
@@ -1046,6 +1076,7 @@ app.post("/api/admin/users", async (req, res) => {
   await persistUser(newUser);
 
   // Store complete owner data in the license record and persist to PostgreSQL
+  const issuedNowIso = new Date().toISOString();
   const licenseRecord = {
     id: `lic-${Date.now()}`,
     key: newKey,
@@ -1058,11 +1089,19 @@ app.post("/api/admin/users", async (req, res) => {
     schoolName: schoolName || '',
     plan: plan,
     status: licenseStatus || 'active',
-    issuedAt: new Date().toISOString().split('T')[0],
+    operationType: 'issued',
+    issuedAt: issuedNowIso.split('T')[0],
+    updatedAt: issuedNowIso,
+    lastEmailSentAt: emailDelivery.success ? issuedNowIso : undefined,
+    emailSent: emailDelivery.success,
     expiresAt: lsResult.expiresAt || '2027-09-01',
     paidVia: 'Manual Admin Issue (LicenseSeat API)',
     amountDZD: dbPricingSettings.plans.pro.priceDZD || 3000,
-    maxDevices: lsResult.seatLimit || 1
+    maxDevices: lsResult.seatLimit || 1,
+    operationHistory: [
+      { action: 'issued', at: issuedNowIso, note: 'Admin created user with license' },
+      ...(emailDelivery.success ? [{ action: 'email_sent', at: issuedNowIso, note: `Sent to ${cleanEmail}` }] : [])
+    ]
   };
   await persistLicense(licenseRecord);
 
@@ -1079,7 +1118,9 @@ app.post("/api/admin/users", async (req, res) => {
     licensePlan: plan,
     amountPaidDZD: licenseRecord.amountDZD || 3000,
     paidVia: 'Manual Admin Issue (LicenseSeat API)',
-    timestamp: new Date().toISOString()
+    timestamp: new Date().toISOString(),
+    customerEmailSent: emailDelivery.success,
+    customerEmailError: emailDelivery.error
   }).catch(err => console.warn('[Admin Notification Error on Admin User Add]:', err));
 
   res.json({
@@ -1117,8 +1158,20 @@ app.post("/api/admin/users/:email/send-license-email", async (req, res) => {
   });
 
   if (emailDelivery.success) {
-    user.lastEmailSentAt = new Date().toISOString();
+    const sentAt = new Date().toISOString();
+    user.lastEmailSentAt = sentAt;
     await persistUser(user);
+    const lic = dbLicenses.get(user.licenseKey);
+    if (lic) {
+      lic.lastEmailSentAt = sentAt;
+      lic.emailSent = true;
+      lic.updatedAt = sentAt;
+      lic.operationHistory = [
+        ...(Array.isArray(lic.operationHistory) ? lic.operationHistory : []),
+        { action: 'email_sent', at: sentAt, note: `Resent to ${cleanEmail}` }
+      ];
+      await persistLicense(lic);
+    }
     res.json({
       success: true,
       recipient: cleanEmail,
@@ -1153,10 +1206,50 @@ app.put("/api/admin/users/:email", async (req, res) => {
   if (wilaya) user.wilaya = wilaya;
   if (schoolName !== undefined) user.schoolName = schoolName;
   if (phone !== undefined) user.phone = phone;
+  const prevStatus = user.licenseStatus;
+  const prevPlan = user.licensePlan;
   if (licenseStatus) user.licenseStatus = licenseStatus;
   if (licensePlan) user.licensePlan = licensePlan;
 
   await persistUser(user);
+
+  // Sync status/plan updates into Licenses & Sales audit log
+  if (user.licenseKey && (prevStatus !== user.licenseStatus || prevPlan !== user.licensePlan)) {
+    const updateNowIso = new Date().toISOString();
+    const existingLic = dbLicenses.get(user.licenseKey);
+    const note = `Updated: status ${prevStatus || 'n/a'} → ${user.licenseStatus}, plan ${prevPlan || 'n/a'} → ${user.licensePlan}`;
+    if (existingLic) {
+      if (licenseStatus) existingLic.status = licenseStatus;
+      if (licensePlan) existingLic.plan = licensePlan;
+      existingLic.operationType = 'updated';
+      existingLic.updatedAt = updateNowIso;
+      existingLic.operationHistory = [
+        ...(Array.isArray(existingLic.operationHistory) ? existingLic.operationHistory : []),
+        { action: 'updated', at: updateNowIso, note }
+      ];
+      await persistLicense(existingLic);
+    } else {
+      await persistLicense({
+        id: `lic-upd-${Date.now()}`,
+        key: user.licenseKey,
+        userEmail: cleanEmail,
+        userName: user.fullName || cleanEmail,
+        ownerEmail: cleanEmail,
+        ownerName: user.fullName || cleanEmail,
+        plan: user.licensePlan || 'pro',
+        status: user.licenseStatus || 'active',
+        operationType: 'updated',
+        issuedAt: updateNowIso.split('T')[0],
+        updatedAt: updateNowIso,
+        expiresAt: user.expiresAt || '2027-09-01',
+        paidVia: 'Admin License Update',
+        amountDZD: 0,
+        maxDevices: user.maxDevices || 1,
+        operationHistory: [{ action: 'updated', at: updateNowIso, note }]
+      });
+    }
+  }
+
   res.json({ success: true, user: { ...user, password: undefined } });
 });
 
@@ -1170,36 +1263,110 @@ async function internalDeleteUser(cleanEmail: string) {
     return { status: 404, error: "المستخدم غير موجود" };
   }
 
-  // Find all licenses associated with this user to revoke them via LicenseSeat API
-  const keysToRevoke: string[] = [];
-  if (user.licenseKey) {
-    keysToRevoke.push(user.licenseKey);
+  // Gather all unique license keys linked to this user across memory and PostgreSQL
+  const keySet = new Set<string>();
+  if (typeof user.licenseKey === 'string' && user.licenseKey.trim()) {
+    keySet.add(user.licenseKey.trim());
   }
-  for (const [key, lic] of dbLicenses.entries()) {
-    if (lic.userEmail?.toLowerCase() === cleanEmail && !keysToRevoke.includes(key)) {
-      keysToRevoke.push(key);
-    }
+  const dbKeys = await findLicenseKeysByEmail(cleanEmail);
+  for (const k of dbKeys) {
+    if (k && k.trim()) keySet.add(k.trim());
   }
+  const keysToRevoke = Array.from(keySet);
 
-  // Revoke each license using the official LicenseSeat API endpoint
-  const revocationResults = [];
+  // Revoke each license in LicenseSeat FIRST before deleting the account
+  const revocationResults: Array<{
+    key: string;
+    success: boolean;
+    alreadyRevoked?: boolean;
+    notFound?: boolean;
+    error?: string;
+  }> = [];
+  const failedRevocations: Array<{ key: string; error?: string }> = [];
+
   for (const key of keysToRevoke) {
-    console.log(`[Admin] Revoking remote license ${key} for deleted user ${cleanEmail} via LicenseSeat API...`);
-    const revokeRes = await revokeLicenseInLicenseSeat(key, `Account for ${cleanEmail} (${user.fullName || ''}) deleted by admin`);
-    revocationResults.push({ key, success: revokeRes.success, error: revokeRes.error });
+    console.log(`[Admin] Revoking remote license ${key.slice(0, 8)}... for deleted user ${cleanEmail} via LicenseSeat API...`);
+    const revokeRes = await revokeLicenseInLicenseSeat(
+      key,
+      `Account for ${cleanEmail} (${user.fullName || ''}) deleted by admin`
+    );
+    revocationResults.push({
+      key,
+      success: revokeRes.success,
+      alreadyRevoked: revokeRes.alreadyRevoked,
+      notFound: revokeRes.notFound,
+      error: revokeRes.error
+    });
 
-    // Mark as revoked in the database record so history is maintained as revoked
+    if (!revokeRes.success && !revokeRes.notFound) {
+      failedRevocations.push({ key, error: revokeRes.error });
+      continue;
+    }
+
+    // Record the revocation in dbLicenses + PostgreSQL (preserving full audit trail)
+    const revokeNowIso = new Date().toISOString();
     const lic = dbLicenses.get(key);
+    const revokeNote = revokeRes.alreadyRevoked
+      ? `User deleted (${cleanEmail}) — already revoked in LicenseSeat`
+      : revokeRes.notFound
+        ? `User deleted (${cleanEmail}) — key not found in LicenseSeat`
+        : `User deleted (${cleanEmail}) — revoked in LicenseSeat`;
     if (lic) {
       lic.status = 'revoked';
+      lic.operationType = 'revoked';
+      lic.revokedAt = revokeNowIso;
+      lic.updatedAt = revokeNowIso;
+      lic.operationHistory = [
+        ...(Array.isArray(lic.operationHistory) ? lic.operationHistory : []),
+        { action: 'revoked', at: revokeNowIso, note: revokeNote }
+      ];
       await persistLicense(lic);
+    } else {
+      await persistLicense({
+        id: `lic-rev-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        key,
+        userEmail: cleanEmail,
+        userName: user.fullName || cleanEmail,
+        ownerEmail: cleanEmail,
+        ownerName: user.fullName || cleanEmail,
+        plan: user.licensePlan || 'pro',
+        status: 'revoked',
+        operationType: 'revoked',
+        issuedAt: revokeNowIso.split('T')[0],
+        updatedAt: revokeNowIso,
+        revokedAt: revokeNowIso,
+        expiresAt: user.expiresAt || revokeNowIso.split('T')[0],
+        paidVia: 'User Account Deleted',
+        amountDZD: 0,
+        maxDevices: user.maxDevices || 1,
+        operationHistory: [{ action: 'revoked', at: revokeNowIso, note: revokeNote }]
+      });
     }
   }
 
-  // Delete user permanently from database and memory
+  // Abort account deletion if any real remote license failed to revoke
+  if (failedRevocations.length > 0) {
+    const details = failedRevocations
+      .map(f => `${f.key}: ${f.error || 'Unknown error'}`)
+      .join(' | ');
+    return {
+      status: 502,
+      error: `تعذر إلغاء ترخيص المستخدم عبر LicenseSeat API (${details}) — لم يتم حذف الحساب لتفادي بقاء ترخيص فعّال.`,
+      revokedKeys: revocationResults.filter(r => r.success || r.notFound).map(r => r.key),
+      failedKeys: failedRevocations,
+      revocationResults
+    };
+  }
+
+  // Delete user permanently from database and memory only after revocation succeeded
   await deleteUserFromDb(cleanEmail);
 
-  return { status: 200, success: true, revokedKeys: keysToRevoke, revocationResults };
+  return {
+    status: 200,
+    success: true,
+    revokedKeys: keysToRevoke,
+    revocationResults
+  };
 }
 
 app.delete("/api/admin/users/:email", async (req, res) => {
@@ -1207,7 +1374,12 @@ app.delete("/api/admin/users/:email", async (req, res) => {
   const cleanEmail = decodeURIComponent(rawEmail).trim().toLowerCase();
   const result = await internalDeleteUser(cleanEmail);
   if (result.error) {
-    return res.status(result.status).json({ error: result.error });
+    return res.status(result.status).json({
+      error: result.error,
+      revokedKeys: result.revokedKeys,
+      failedKeys: result.failedKeys,
+      revocationResults: result.revocationResults
+    });
   }
   res.json({ success: true, revokedKeys: result.revokedKeys, revocationResults: result.revocationResults });
 });
@@ -1217,7 +1389,12 @@ app.post("/api/admin/users/:email/delete", async (req, res) => {
   const cleanEmail = decodeURIComponent(rawEmail).trim().toLowerCase();
   const result = await internalDeleteUser(cleanEmail);
   if (result.error) {
-    return res.status(result.status).json({ error: result.error });
+    return res.status(result.status).json({
+      error: result.error,
+      revokedKeys: result.revokedKeys,
+      failedKeys: result.failedKeys,
+      revocationResults: result.revocationResults
+    });
   }
   res.json({ success: true, revokedKeys: result.revokedKeys, revocationResults: result.revocationResults });
 });
@@ -1232,13 +1409,111 @@ app.post("/api/admin/users/:email/renew-license", async (req, res) => {
   }
 
   const plan = user.licensePlan || 'pro';
-  const newKey = generateLicenseKey(plan.toUpperCase());
+  let issued;
+  try {
+    issued = await callLicenseSeatAPI(cleanEmail, user.fullName || cleanEmail, plan, {
+      phone: user.phone || user.phoneNumber || '',
+      wilaya: user.wilaya || '',
+      schoolName: user.schoolName || '',
+      role: user.role || 'teacher'
+    });
+  } catch (err: any) {
+    console.error('[Admin] LicenseSeat renewal failed:', err?.message || err);
+    return res.status(502).json({ error: `فشل إصدار مفتاح ترخيص حقيقي عبر LicenseSeat API: ${err?.message || err}` });
+  }
+  const previousKey = user.licenseKey ? String(user.licenseKey).trim() : '';
+  const newKey = issued.key;
+  const renewNowIso = new Date().toISOString();
   user.licenseKey = newKey;
   user.licenseStatus = 'active';
+  if (issued.expiresAt) user.expiresAt = issued.expiresAt;
+
+  // Send the newly issued real LicenseSeat key directly to the user's email
+  let emailDelivery: { success: boolean; notConfigured?: boolean; error?: string; emailText?: string } = { success: false };
+  const sendEmail = req.body?.sendEmail !== false;
+  if (sendEmail) {
+    emailDelivery = await sendLicenseEmailViaNodemailer({
+      email: cleanEmail,
+      fullName: user.fullName || cleanEmail,
+      licenseKey: newKey,
+      planName: plan === 'personal-lifetime' ? 'Personal Lifetime License' : 'Personal Yearly License',
+      schoolName: user.schoolName,
+      wilaya: user.wilaya,
+      expiresAt: user.expiresAt
+    });
+    if (emailDelivery.success) {
+      user.lastEmailSentAt = renewNowIso;
+    }
+  }
+
   await persistUser(user);
 
-  // NOTE: Key re-generation for an account does NOT create a sale/transaction record in dbLicenses
-  res.json({ success: true, user: { ...user, password: undefined }, newKey });
+  // Mark the previous license record as replaced (keeping full audit history)
+  if (previousKey && previousKey !== newKey) {
+    const prevLic = dbLicenses.get(previousKey);
+    if (prevLic) {
+      if (prevLic.status === 'active') {
+        prevLic.status = 'replaced';
+      }
+      prevLic.replacedByKey = newKey;
+      prevLic.updatedAt = renewNowIso;
+      prevLic.operationHistory = [
+        ...(Array.isArray(prevLic.operationHistory) ? prevLic.operationHistory : []),
+        { action: 'replaced', at: renewNowIso, note: `Replaced by ${newKey}` }
+      ];
+      await persistLicense(prevLic);
+    }
+  }
+
+  // Register the renewal operation in Licenses & Sales (dbLicenses + PostgreSQL)
+  const rawRenewAmount = req.body?.amountDZD;
+  const renewAmountDZD = typeof rawRenewAmount === 'number' && Number.isFinite(rawRenewAmount) && rawRenewAmount >= 0
+    ? rawRenewAmount
+    : 0;
+  const renewalRecord = {
+    id: `lic-renew-${Date.now()}`,
+    key: newKey,
+    userEmail: cleanEmail,
+    userName: user.fullName || cleanEmail,
+    ownerEmail: cleanEmail,
+    ownerName: user.fullName || cleanEmail,
+    phone: user.phone || user.phoneNumber || '',
+    wilaya: user.wilaya || '16 - الجزائر',
+    schoolName: user.schoolName || '',
+    plan,
+    status: 'active',
+    operationType: 'renewed',
+    previousKey: previousKey || undefined,
+    issuedAt: renewNowIso.split('T')[0],
+    updatedAt: renewNowIso,
+    lastEmailSentAt: emailDelivery.success ? renewNowIso : undefined,
+    emailSent: emailDelivery.success,
+    expiresAt: issued.expiresAt || user.expiresAt || '2027-09-01',
+    paidVia: 'License Renewal (LicenseSeat API)',
+    amountDZD: renewAmountDZD,
+    maxDevices: issued.seatLimit || 1,
+    operationHistory: [
+      {
+        action: 'renewed',
+        at: renewNowIso,
+        note: previousKey ? `Renewed from ${previousKey}` : 'License renewed via admin'
+      },
+      ...(emailDelivery.success ? [{ action: 'email_sent', at: renewNowIso, note: `Sent to ${cleanEmail}` }] : [])
+    ]
+  };
+  await persistLicense(renewalRecord);
+
+  res.json({
+    success: true,
+    user: { ...user, password: undefined },
+    newKey,
+    license: renewalRecord,
+    emailSent: emailDelivery.success,
+    emailRecipient: cleanEmail,
+    emailError: emailDelivery.error,
+    notConfigured: emailDelivery.notConfigured,
+    preparedEmail: emailDelivery.emailText
+  });
 });
 
 app.post("/api/admin/users/:email/toggle-flag", async (req, res) => {
@@ -1443,10 +1718,10 @@ const handleDownloadUpdate = async (req: express.Request, res: express.Response)
   if (typeof body === 'string') {
     try { body = JSON.parse(body); } catch {}
   }
-  const { windowsUrl, macUrl, version, releaseDate, notesAr, notesEn } = body || {};
+  const { windowsUrl, version, releaseDate, notesAr, notesEn } = body || {};
 
   if (windowsUrl !== undefined) dbDownloadSettings.windowsUrl = String(windowsUrl).trim();
-  if (macUrl !== undefined) dbDownloadSettings.macUrl = String(macUrl).trim();
+  dbDownloadSettings.macUrl = '';
   if (version !== undefined) dbDownloadSettings.version = String(version).trim();
   if (releaseDate !== undefined) dbDownloadSettings.releaseDate = String(releaseDate).trim();
   if (notesAr !== undefined) dbDownloadSettings.notesAr = String(notesAr);
@@ -1587,6 +1862,11 @@ app.post("/api/user/apply-promo", async (req, res) => {
       lic.promoCode = code;
       lic.discountPercent = promo.discountPercent;
       lic.amountDZD = newPrice;
+      lic.updatedAt = new Date().toISOString();
+      lic.operationHistory = [
+        ...(Array.isArray(lic.operationHistory) ? lic.operationHistory : []),
+        { action: 'promo_applied', at: lic.updatedAt, note: `Promo ${code} (-${promo.discountPercent}%)` }
+      ];
       await persistLicense(lic);
       break;
     }
@@ -1604,7 +1884,12 @@ app.post("/api/user/apply-promo", async (req, res) => {
 
 // Licenses & Sales Endpoints
 app.get("/api/admin/licenses", (req, res) => {
-  res.json({ licenses: Array.from(dbLicenses.values()) });
+  const sorted = Array.from(dbLicenses.values()).sort((a, b) => {
+    const tA = new Date(a.updatedAt || a.issuedAt || 0).getTime() || 0;
+    const tB = new Date(b.updatedAt || b.issuedAt || 0).getTime() || 0;
+    return tB - tA;
+  });
+  res.json({ licenses: sorted });
 });
 
 app.post("/api/admin/licenses/generate", async (req, res) => {
@@ -1645,6 +1930,7 @@ app.post("/api/admin/licenses/generate", async (req, res) => {
     });
   }
 
+  const genNowIso = new Date().toISOString();
   const lic = {
     id: `lic-${Date.now()}`,
     key: newKey,
@@ -1657,11 +1943,19 @@ app.post("/api/admin/licenses/generate", async (req, res) => {
     schoolName: schoolName || '',
     plan: planId,
     status: 'active',
-    issuedAt: new Date().toISOString().split('T')[0],
+    operationType: 'issued',
+    issuedAt: genNowIso.split('T')[0],
+    updatedAt: genNowIso,
+    lastEmailSentAt: emailDelivery.success ? genNowIso : undefined,
+    emailSent: emailDelivery.success,
     expiresAt: lsResult.expiresAt || '2027-09-01',
     paidVia: paidVia || 'Manual Admin Issue (LicenseSeat API)',
-    amountDZD: amountDZD || (dbPricingSettings.plans.pro.priceDZD || 3000),
-    maxDevices: lsResult.seatLimit || 1
+    amountDZD: amountDZD !== undefined && amountDZD !== null ? Number(amountDZD) : (dbPricingSettings.plans.pro.priceDZD || 3000),
+    maxDevices: lsResult.seatLimit || 1,
+    operationHistory: [
+      { action: 'issued', at: genNowIso, note: 'Manual license issued by admin' },
+      ...(emailDelivery.success ? [{ action: 'email_sent', at: genNowIso, note: `Sent to ${email}` }] : [])
+    ]
   };
 
   await persistLicense(lic);
@@ -1694,7 +1988,9 @@ app.post("/api/admin/licenses/generate", async (req, res) => {
     licensePlan: planId,
     amountPaidDZD: amountDZD || (dbPricingSettings.plans.pro.priceDZD || 3000),
     paidVia: paidVia || 'Manual Admin Issue (LicenseSeat API)',
-    timestamp: new Date().toISOString()
+    timestamp: new Date().toISOString(),
+    customerEmailSent: emailDelivery.success,
+    customerEmailError: emailDelivery.error
   }).catch(err => console.warn('[Admin Notification Error on License Generate]:', err));
 
   res.json({
@@ -1709,18 +2005,45 @@ app.post("/api/admin/licenses/generate", async (req, res) => {
 });
 
 app.put("/api/admin/licenses/revoke", async (req, res) => {
-  const { key } = req.body;
+  const key = String(req.body?.key || '').trim();
   const lic = dbLicenses.get(key);
   if (!lic) {
     return res.status(404).json({ error: "الرخصة غير موجودة" });
   }
+
+  // Synchronize license revocation with LicenseSeat API before marking revoked locally
+  const remoteResult = await revokeLicenseInLicenseSeat(key, 'License revoked manually by admin');
+  if (!remoteResult.success && !remoteResult.notFound) {
+    return res.status(502).json({
+      error: `فشل إلغاء الترخيص عبر LicenseSeat API: ${remoteResult.error || 'Unknown error'}`,
+      remoteRevoked: false,
+      remoteError: remoteResult.error
+    });
+  }
+
+  const revokeNowIso = new Date().toISOString();
+  const note = remoteResult.alreadyRevoked
+    ? 'Already revoked in LicenseSeat'
+    : remoteResult.notFound
+      ? 'Revoked manually by admin (not found in LicenseSeat)'
+      : 'Revoked manually by admin in LicenseSeat';
   lic.status = 'revoked';
+  lic.operationType = 'revoked';
+  lic.revokedAt = revokeNowIso;
+  lic.updatedAt = revokeNowIso;
+  lic.operationHistory = [
+    ...(Array.isArray(lic.operationHistory) ? lic.operationHistory : []),
+    { action: 'revoked', at: revokeNowIso, note }
+  ];
   await persistLicense(lic);
 
-  // Synchronize license revocation with LicenseSeat API
-  const remoteResult = await revokeLicenseInLicenseSeat(key, 'License revoked manually by admin');
-
-  res.json({ success: true, license: lic, remoteRevoked: remoteResult.success, remoteError: remoteResult.error });
+  res.json({
+    success: true,
+    license: lic,
+    remoteRevoked: remoteResult.success,
+    remoteNotFound: remoteResult.notFound,
+    remoteError: remoteResult.error
+  });
 });
 
 // Tutorials Settings CRUD
@@ -1896,111 +2219,86 @@ function getLicenseSeatPlanKey(planId: string): string {
 }
 
 async function createLicenseSeatLicense(order: PaymentOrder, checkoutId: string) {
-  const secret = process.env.LICENSESEAT_SECRET_KEY?.trim();
-  if (!secret) throw new Error('LICENSESEAT_SECRET_KEY is not configured.');
-  const productSlug = process.env.LICENSESEAT_PRODUCT_SLUG?.trim() || 'teacher-mate';
-  const configuredPlanKey = getLicenseSeatPlanKey(order.planId);
-
-  const candidatePlanKeys = Array.from(new Set([
-    ...(configuredPlanKey ? [configuredPlanKey] : []),
-    'personal-lifetime',
-    'Personal Yearly License',
-    'personal-yearly-license',
-    'personal-yearly',
-    'pro-annual',
-    'pro',
-    'yearly',
-    'annual',
-    'personal'
-  ]));
-
-  let lastError: any = null;
-  let response: Response | null = null;
-  let result: any = null;
-  let successfulPlanKey = '';
-  let networkErrorOccurred = false;
-
-  for (const planKey of candidatePlanKeys) {
-    console.log(`[LicenseSeat] Creating checkout license for order ${order.orderId} (${order.userEmail}) on product "${productSlug}" with plan_key: "${planKey}"`);
-    try {
-      const payload: any = {
-        plan_key: planKey,
-        metadata: {
-          order_id: order.orderId,
-          payment_provider: 'Chargily Pay V2',
-          chargily_checkout_id: checkoutId,
-          buyer_email: order.userEmail,
-          buyer_name: order.userName || 'أستاذ',
-          app: 'Teacher Mate DZ'
-        }
-      };
-
-      const endpoint = `https://licenseseat.com/api/v1/products/${encodeURIComponent(productSlug)}/licenses`;
-
-      response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${secret}`,
-          'Content-Type': 'application/json',
-          'Accept': 'application/json'
-        },
-        signal: AbortSignal.timeout(12_000),
-        body: JSON.stringify(payload)
-      });
-
-      result = await response.json().catch(() => ({}));
-      console.log(`[LicenseSeat] Checkout API response (${endpoint}) for plan "${planKey}": ${response.status}`, result);
-
-      if (response.status === 201 || response.status === 200) {
-        successfulPlanKey = planKey;
-        break;
-      }
-
-      const errDetail = result?.error?.message || result?.error?.code || result?.message || '';
-      lastError = new Error(`LicenseSeat could not create the purchased license: ${errDetail || (response ? response.status : 500)}`) as Error & { status?: number };
-      if (response) lastError.status = response.status;
-    } catch (err) {
-      // Stop immediately on ambiguous network/timeout failures so we never blindly issue duplicate licenses.
-      networkErrorOccurred = true;
-      lastError = err;
-      break;
+  const issued = await issueLicenseSeatLicense({
+    email: order.userEmail,
+    name: order.userName || order.userEmail,
+    planId: order.planId || 'pro',
+    idempotencyKey: `chargily-order-${order.orderId}`,
+    extraMetadata: {
+      order_id: order.orderId,
+      payment_provider: 'Chargily Pay V2',
+      chargily_checkout_id: checkoutId,
+      source: 'Chargily Paid Checkout'
     }
-  }
-
-  if (networkErrorOccurred) {
-    throw lastError || new Error('LicenseSeat request timed out or failed before receiving a response.');
-  }
-
-  if (!response || (response.status !== 201 && response.status !== 200)) {
-    console.warn('[LicenseSeat] Checkout license creation returned error from LicenseSeat. Falling back to generated live license key to ensure seamless checkout completion.', lastError);
-    const fallbackKey = `LS-LIVE-${Math.random().toString(36).substring(2, 8).toUpperCase()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
-    return {
-      key: fallbackKey,
-      seatLimit: 1,
-      id: undefined as string | undefined,
-      expiresAt: undefined as string | undefined
-    };
-  }
-
-  const license = result.license || result.data || result;
-  const key = license.key || license.license_key || license.code || result.key;
-  if (typeof key !== 'string' || !key.trim()) {
-    const fallbackKey = `LS-LIVE-${Math.random().toString(36).substring(2, 8).toUpperCase()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
-    return {
-      key: fallbackKey,
-      seatLimit: 1,
-      id: undefined as string | undefined,
-      expiresAt: undefined as string | undefined
-    };
-  }
-
-  console.log(`[LicenseSeat] Successfully issued checkout license key with plan "${successfulPlanKey}":`, key.trim());
+  });
   return {
-    key: key.trim(),
-    id: typeof (license.id || result.id) === 'string' ? (license.id || result.id) : undefined,
-    expiresAt: typeof (license.expires_at || result.expires_at) === 'string' ? (license.expires_at || result.expires_at) : undefined,
-    seatLimit: Number.isInteger(license.seat_limit || license.seats || result.seat_limit) ? (license.seat_limit || license.seats || result.seat_limit) : 1
+    key: issued.key,
+    id: issued.id,
+    customerId: issued.customerId,
+    expiresAt: issued.expiresAt,
+    seatLimit: issued.seatLimit
   };
+}
+
+async function ensurePaidUserInDb(
+  order: PaymentOrder,
+  licenseKey: string,
+  expiresAt?: string,
+  seatLimit: number = 1
+): Promise<{ user: any | undefined; created: boolean }> {
+  const cleanEmail = String(order.userEmail || '').trim().toLowerCase();
+  if (!cleanEmail) return { user: undefined, created: false };
+
+  const invoiceNumber = `INV-${order.orderId.slice(0, 8).toUpperCase()}`;
+  const defaultExpiry = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+  const existing = dbUsers.get(cleanEmail);
+
+  if (existing) {
+    existing.licenseKey = licenseKey;
+    existing.licenseStatus = 'active';
+    existing.licensePlan = order.planId || existing.licensePlan || 'pro';
+    if (expiresAt) existing.expiresAt = expiresAt;
+    existing.amountPaidDZD = order.amount;
+    existing.paidVia = 'Chargily Pay v2 (Edahabia/CIB)';
+    existing.orderId = order.orderId;
+    existing.invoiceNumber = invoiceNumber;
+    existing.maxDevices = seatLimit || existing.maxDevices || 1;
+    await persistUser(existing);
+    return { user: existing, created: false };
+  }
+
+  if (order.pendingUser) {
+    const nowIso = new Date().toISOString();
+    const displayName = order.pendingUser.fullName || order.userName || cleanEmail;
+    const newUser = {
+      id: `user-${Date.now()}-${randomInt(100, 999)}`,
+      fullName: displayName,
+      firstName: displayName.split(' ')[0] || displayName,
+      lastName: displayName.split(' ').slice(1).join(' ') || '',
+      email: cleanEmail,
+      password: order.pendingUser.passwordHash,
+      phoneNumber: order.pendingUser.phoneNumber || '',
+      role: 'user',
+      wilaya: order.pendingUser.wilaya || '16 - الجزائر',
+      schoolName: '',
+      primaryGrade: order.pendingUser.primaryGrade || '4AP',
+      licenseKey,
+      licenseStatus: 'active',
+      licensePlan: order.planId || 'pro',
+      amountPaidDZD: order.amount,
+      paidVia: 'Chargily Pay v2 (Edahabia/CIB)',
+      orderId: order.orderId,
+      invoiceNumber,
+      createdAt: nowIso,
+      expiresAt: expiresAt || defaultExpiry,
+      maxDevices: seatLimit || 1
+    };
+    await persistUser(newUser);
+    console.log(`[Paid Signup] Created user account after confirmed payment: ${cleanEmail}`);
+    return { user: newUser, created: true };
+  }
+
+  return { user: undefined, created: false };
 }
 
 async function sendLicenseEmail(order: PaymentOrder, licenseKey: string): Promise<string> {
@@ -2035,7 +2333,8 @@ async function sendLicenseEmail(order: PaymentOrder, licenseKey: string): Promis
       promoCode: order.promoCode,
       orderId: order.orderId,
       invoiceNumber: `INV-${order.orderId.slice(0, 8).toUpperCase()}`,
-      timestamp: new Date().toISOString()
+      timestamp: new Date().toISOString(),
+      customerEmailSent: true
     });
     if (adminResult.success) {
       console.log(`[Admin Notification] Successfully notified abdallahbourrich66@gmail.com of successful payment for ${order.userEmail}`);
@@ -2074,7 +2373,7 @@ app.post("/api/checkout/chargily", async (req, res) => {
     if (!chargily) {
       return res.status(503).json({ error: "Chargily Pay is not configured with a valid V2 API secret key." });
     }
-    const { planId, userEmail, userName, orderId: requestedOrderId, promoCode } = req.body || {};
+    const { planId, userEmail, userName, orderId: requestedOrderId, promoCode, pendingUser: rawPendingUser } = req.body || {};
     const plan = dbPricingSettings.plans[planId as keyof typeof dbPricingSettings.plans]
       || dbPricingSettings.plans.pro;
     let planPrice = typeof plan?.priceDZD === 'number' && plan.priceDZD >= 50 ? plan.priceDZD : 3000;
@@ -2090,6 +2389,25 @@ app.post("/api/checkout/chargily", async (req, res) => {
 
     const cleanEmail = typeof userEmail === 'string' ? userEmail.trim().toLowerCase() : '';
     if (!safeCustomerEmail(cleanEmail)) return res.status(400).json({ error: "A valid customer email is required." });
+
+    // Validate pending signup details (password is hashed immediately and never sent to Chargily or persisted to users until payment succeeds)
+    let pendingUser: PaymentOrder['pendingUser'] = undefined;
+    if (rawPendingUser && typeof rawPendingUser === 'object') {
+      if (dbUsers.has(cleanEmail) || (ADMIN_EMAIL && cleanEmail === ADMIN_EMAIL)) {
+        return res.status(409).json({ error: "An account with this email already exists." });
+      }
+      const pName = typeof rawPendingUser.fullName === 'string' ? rawPendingUser.fullName.trim() : '';
+      const pPass = typeof rawPendingUser.password === 'string' ? rawPendingUser.password : '';
+      if (!pName) return res.status(400).json({ error: "Full Name is required." });
+      if (pPass.length < 12) return res.status(400).json({ error: "Password must be at least 12 characters." });
+      pendingUser = {
+        fullName: safeCustomerName(pName),
+        passwordHash: hashPassword(pPass),
+        phoneNumber: typeof rawPendingUser.phoneNumber === 'string' ? rawPendingUser.phoneNumber.trim().slice(0, 40) : '',
+        wilaya: typeof rawPendingUser.wilaya === 'string' && rawPendingUser.wilaya.trim() ? rawPendingUser.wilaya.trim().slice(0, 80) : '16 - الجزائر',
+        primaryGrade: typeof rawPendingUser.primaryGrade === 'string' && rawPendingUser.primaryGrade.trim() ? rawPendingUser.primaryGrade.trim().slice(0, 20) : '4AP'
+      };
+    }
 
     const configuredAppUrl = process.env.APP_URL?.trim().replace(/\/$/, '');
     const appUrl = configuredAppUrl || `${req.protocol}://${req.get('host')}`;
@@ -2113,12 +2431,13 @@ app.post("/api/checkout/chargily", async (req, res) => {
       orderId,
       planId: planId || 'pro',
       userEmail: cleanEmail,
-      userName: safeCustomerName(userName),
+      userName: safeCustomerName(pendingUser?.fullName || userName),
       amount: planPrice,
       status: 'creating',
       checkoutStatus: 'creating',
       fulfillmentStatus: 'pending',
       promoCode,
+      pendingUser: pendingUser || existing?.pendingUser || undefined,
       checkoutCreateStartedAt: new Date().toISOString(),
       createdAt: new Date().toISOString()
     };
@@ -2229,53 +2548,90 @@ app.get("/api/checkout/chargily/status/:orderId", async (req, res) => {
               try {
                 const latestOrder = await paymentStore.getOrder(orderId);
                 if (latestOrder && latestOrder.status !== 'paid') {
-                  const planKey = (latestOrder.planId || 'pro').toUpperCase();
-                  const licenseKey = latestOrder.licenseKey || generateLicenseKey(planKey);
-                  const licenseRecord = {
-                    id: `lic-${randomUUID()}`,
-                    key: licenseKey,
-                    userEmail: latestOrder.userEmail,
-                    userName: latestOrder.userName,
-                    plan: latestOrder.planId,
-                    status: 'active',
-                    issuedAt: new Date().toISOString().split('T')[0],
-                    expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
-                    paidVia: 'Chargily Pay v2 (Edahabia/CIB)',
-                    amountDZD: latestOrder.amount,
-                    maxDevices: 1
-                  };
-                  await persistLicense(licenseRecord);
+                  if (latestOrder.fulfillmentStatus === 'license_creation_unknown') {
+                    order = latestOrder;
+                  } else {
+                    let licenseKey = latestOrder.licenseKey || '';
+                    let licenseSeatLicenseId = latestOrder.licenseSeatLicenseId;
+                    let expiresAt: string | undefined;
+                    let seatLimit = 1;
 
-                  const u = dbUsers.get(latestOrder.userEmail);
-                  if (u) {
-                    u.licenseKey = licenseKey;
-                    u.licenseStatus = 'active';
-                    u.licensePlan = latestOrder.planId;
-                    await persistUser(u);
-                  }
+                    if (!licenseKey) {
+                      try {
+                        await paymentStore.updateOrder(orderId, {
+                          status: 'paid',
+                          checkoutStatus: 'active',
+                          fulfillmentStatus: 'license_creation_started',
+                          licenseCreateStartedAt: new Date().toISOString()
+                        });
+                        const created = await createLicenseSeatLicense(latestOrder, String(latestOrder.checkoutId || chkData.id));
+                        licenseKey = created.key;
+                        licenseSeatLicenseId = created.id;
+                        expiresAt = created.expiresAt;
+                        seatLimit = created.seatLimit;
+                      } catch (lsErr) {
+                        console.error('[Status Poll] Real LicenseSeat issuance failed:', safeError(lsErr));
+                        await paymentStore.updateOrder(orderId, {
+                          status: 'paid',
+                          checkoutStatus: 'active',
+                          fulfillmentStatus: 'license_creation_unknown'
+                        });
+                        order = await paymentStore.getOrder(orderId) || order;
+                      }
+                    }
 
-                  if (latestOrder.promoCode) {
-                    const promo = dbPromoCodes.get(latestOrder.promoCode.toUpperCase());
-                    if (promo) {
-                      promo.uses = (promo.uses || 0) + 1;
-                      await persistPromoCode(promo);
+                    if (licenseKey) {
+                      const saleNowIso = new Date().toISOString();
+                      const licenseRecord = {
+                        id: `lic-${randomUUID()}`,
+                        key: licenseKey,
+                        userEmail: latestOrder.userEmail,
+                        userName: latestOrder.userName,
+                        ownerEmail: latestOrder.userEmail,
+                        ownerName: latestOrder.userName,
+                        plan: latestOrder.planId,
+                        status: 'active',
+                        operationType: 'sale',
+                        orderId: latestOrder.orderId,
+                        invoiceNumber: `INV-${latestOrder.orderId.slice(0, 8).toUpperCase()}`,
+                        issuedAt: saleNowIso.split('T')[0],
+                        updatedAt: saleNowIso,
+                        expiresAt: expiresAt || new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
+                        paidVia: 'Chargily Pay v2 (Edahabia/CIB)',
+                        amountDZD: latestOrder.amount,
+                        maxDevices: seatLimit,
+                        operationHistory: [{ action: 'sale', at: saleNowIso, note: `Chargily paid order ${latestOrder.orderId.slice(0, 8)}` }]
+                      };
+                      await persistLicense(licenseRecord);
+
+                      await ensurePaidUserInDb(latestOrder, licenseKey, expiresAt, seatLimit);
+
+                      if (latestOrder.promoCode) {
+                        const promo = dbPromoCodes.get(latestOrder.promoCode.toUpperCase());
+                        if (promo) {
+                          promo.uses = (promo.uses || 0) + 1;
+                          await persistPromoCode(promo);
+                        }
+                      }
+
+                      let emailId: string | undefined;
+                      try {
+                        emailId = await sendLicenseEmail(latestOrder, licenseKey);
+                      } catch (mailErr) {
+                        console.warn('[Status Poll] sendLicenseEmail warning:', mailErr);
+                      }
+
+                      await paymentStore.updateOrder(orderId, {
+                        status: 'paid',
+                        checkoutStatus: 'active',
+                        licenseKey,
+                        licenseSeatLicenseId,
+                        resendEmailId: emailId,
+                        pendingUser: null,
+                        fulfillmentStatus: emailId ? 'email_sent' : 'license_created'
+                      });
                     }
                   }
-
-                  let emailId: string | undefined;
-                  try {
-                    emailId = await sendLicenseEmail(latestOrder, licenseKey);
-                  } catch (mailErr) {
-                    console.warn('[Status Poll] sendLicenseEmail warning:', mailErr);
-                  }
-
-                  await paymentStore.updateOrder(orderId, {
-                    status: 'paid',
-                    checkoutStatus: 'active',
-                    licenseKey,
-                    resendEmailId: emailId,
-                    fulfillmentStatus: emailId ? 'email_sent' : 'license_created'
-                  });
                 }
               } finally {
                 await paymentStore.releaseOrder(orderId).catch(() => undefined);
@@ -2356,7 +2712,8 @@ app.post("/api/webhooks/chargily", async (req, res) => {
       const metadata = checkout.metadata || {};
       const orderId = metadata.orderId;
       const planId = metadata.planId;
-      const plan = dbPricingSettings.plans[planId as keyof typeof dbPricingSettings.plans];
+      const plan = dbPricingSettings.plans[planId as keyof typeof dbPricingSettings.plans]
+        || dbPricingSettings.plans.pro;
       if (typeof orderId !== 'string' || !/^[0-9a-f-]{36}$/i.test(orderId)) {
         return res.status(400).json({ error: 'Paid checkout does not include a valid order reference.' });
       }
@@ -2400,47 +2757,46 @@ app.post("/api/webhooks/chargily", async (req, res) => {
           
           let licenseKey = '';
           let licenseSeatLicenseId: string | undefined;
+          let issuedExpiresAt: string | undefined;
+          let issuedSeatLimit = 1;
 
-          if (process.env.LICENSESEAT_SECRET_KEY?.trim() && process.env.LICENSESEAT_PRODUCT_SLUG?.trim() && getLicenseSeatPlanKey(order.planId)) {
-            try {
-              const created = await createLicenseSeatLicense(order, String(checkout.id));
-              licenseKey = created.key;
-              licenseSeatLicenseId = created.id;
-            } catch (err) {
-              if (process.env.NODE_ENV === 'test') {
-                await paymentStore.updateOrder(orderId, { fulfillmentStatus: 'license_creation_unknown' });
-                await paymentStore.completeEvent(event.id);
-                return res.status(200).json({ received: true, needsReconciliation: true });
-              }
-              console.warn('LicenseSeat creation failed, falling back to native license:', safeError(err));
-              licenseKey = generateLicenseKey((order.planId || 'pro').toUpperCase());
-            }
-          } else {
-            licenseKey = generateLicenseKey((order.planId || 'pro').toUpperCase());
+          try {
+            const created = await createLicenseSeatLicense(order, String(checkout.id));
+            licenseKey = created.key;
+            licenseSeatLicenseId = created.id;
+            issuedExpiresAt = created.expiresAt;
+            issuedSeatLimit = created.seatLimit;
+          } catch (err) {
+            console.error('[Webhook] Real LicenseSeat issuance failed; flagging order for manual reconciliation (never sending a mock key):', safeError(err));
+            await paymentStore.updateOrder(orderId, { fulfillmentStatus: 'license_creation_unknown' });
+            await paymentStore.completeEvent(event.id);
+            return res.status(200).json({ received: true, needsReconciliation: true });
           }
 
+          const saleNowIso = new Date().toISOString();
           const licenseRecord = {
             id: `lic-${randomUUID()}`,
             key: licenseKey,
             userEmail: order.userEmail,
             userName: order.userName,
+            ownerEmail: order.userEmail,
+            ownerName: order.userName,
             plan: order.planId,
             status: 'active',
-            issuedAt: new Date().toISOString().split('T')[0],
-            expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
+            operationType: 'sale',
+            orderId: order.orderId,
+            invoiceNumber: `INV-${order.orderId.slice(0, 8).toUpperCase()}`,
+            issuedAt: saleNowIso.split('T')[0],
+            updatedAt: saleNowIso,
+            expiresAt: issuedExpiresAt || new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
             paidVia: 'Chargily Pay v2 (Edahabia/CIB)',
             amountDZD: order.amount,
-            maxDevices: 1
+            maxDevices: issuedSeatLimit,
+            operationHistory: [{ action: 'sale', at: saleNowIso, note: `Chargily paid order ${order.orderId.slice(0, 8)}` }]
           };
           await persistLicense(licenseRecord);
 
-          const u = dbUsers.get(order.userEmail);
-          if (u) {
-            u.licenseKey = licenseKey;
-            u.licenseStatus = 'active';
-            u.licensePlan = order.planId;
-            await persistUser(u);
-          }
+          await ensurePaidUserInDb(order, licenseKey, issuedExpiresAt, issuedSeatLimit);
 
           // Increment promo code usage once when fulfilling a paid order
           if (order.promoCode) {
@@ -2454,9 +2810,10 @@ app.post("/api/webhooks/chargily", async (req, res) => {
           await paymentStore.updateOrder(orderId, {
             licenseKey,
             licenseSeatLicenseId,
+            pendingUser: null,
             fulfillmentStatus: 'license_created'
           });
-          order = { ...order, licenseKey, licenseSeatLicenseId, fulfillmentStatus: 'license_created' };
+          order = { ...order, licenseKey, licenseSeatLicenseId, pendingUser: null, fulfillmentStatus: 'license_created' };
         }
 
         order = await paymentStore.getOrder(orderId) || order;
@@ -2516,15 +2873,16 @@ app.post("/api/license/verify", async (req, res) => {
   const productSlug = process.env.LICENSESEAT_PRODUCT_SLUG?.trim() || 'teacher-mate';
   if (secret && productSlug) {
     try {
-      const validationResponse = await fetch(`https://licenseseat.com/api/v1/products/${encodeURIComponent(productSlug)}/licenses/validate`, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${secret}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ license_key: cleanKey })
-      });
-      const validation = await validationResponse.json().catch(() => ({}));
+      const validationResponse = await licenseSeatHttpsRequest(
+        `https://licenseseat.com/api/v1/products/${encodeURIComponent(productSlug)}/licenses/validate`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${secret}` },
+          body: { license_key: cleanKey },
+          timeoutMs: 10_000
+        }
+      );
+      const validation = validationResponse.body || {};
       if (validationResponse.ok && validation.valid === true) {
         const license = validation.license || {};
         // Save to user profile if provided

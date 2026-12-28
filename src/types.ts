@@ -119,14 +119,27 @@ export type AppDownloadSettings = {
   lastUpdated?: string;
 };
 
+export interface LicenseOperationEvent {
+  action: 'sale' | 'issued' | 'renewed' | 'updated' | 'revoked' | 'email_sent' | 'promo_applied' | 'replaced';
+  at: string;
+  note?: string;
+}
+
 export interface LicenseRecord {
   id: string;
   key: string;
   userEmail: string;
   userName?: string;
   plan: 'pro' | string;
-  status: 'active' | 'revoked' | 'expired';
+  status: 'active' | 'revoked' | 'expired' | 'replaced' | 'trial';
+  operationType?: 'sale' | 'issued' | 'renewed' | 'updated' | 'revoked';
+  previousKey?: string;
+  replacedByKey?: string;
   issuedAt: string;
+  updatedAt?: string;
+  revokedAt?: string;
+  lastEmailSentAt?: string;
+  emailSent?: boolean;
   expiresAt: string;
   paidVia: 'Chargily Pay v2 (Edahabia/CIB)' | 'BaridiMob / CCP' | 'Manual Admin Issue' | 'Trial Demo' | string;
   amountDZD: number;
@@ -136,6 +149,7 @@ export interface LicenseRecord {
   originalPriceDZD?: number;
   orderId?: string;
   invoiceNumber?: string;
+  operationHistory?: LicenseOperationEvent[];
 }
 
 export interface SupportInquiry {

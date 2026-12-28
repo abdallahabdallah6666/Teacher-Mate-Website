@@ -242,36 +242,62 @@ export async function sendLicenseEmailViaNodemailer(params: LicenseEmailParams):
     };
   }
 
+  const recipient = String(params.email || '').trim().toLowerCase();
+  if (!recipient || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
+    return {
+      success: false,
+      error: `عنوان البريد الإلكتروني غير صالح: "${params.email}"`,
+      emailText: text,
+      emailHtml: html,
+      recipient: params.email
+    };
+  }
+
   try {
     const transporter = createSmtpTransporter(config);
-    const fromAddress = `"${config.fromName}" <${config.fromEmail || config.user}>`;
+    const fromEmail = (config.fromEmail || config.user).trim();
+    const fromAddress = `"${config.fromName}" <${fromEmail}>`;
 
-    console.log(`[SMTP] Sending license email directly to ${params.email} from ${fromAddress}...`);
+    console.log(`[SMTP] Sending license email directly to ${recipient} from ${fromAddress}...`);
     const info = await transporter.sendMail({
       from: fromAddress,
-      to: params.email,
-      replyTo: config.fromEmail || config.user,
+      to: recipient,
+      replyTo: fromEmail,
       subject,
       text,
       html
     });
 
-    console.log(`[SMTP] Email successfully delivered to ${params.email}! Message ID: ${info.messageId}`);
+    const accepted = Array.isArray(info.accepted) ? info.accepted.map(String) : [];
+    const rejected = Array.isArray(info.rejected) ? info.rejected.map(String) : [];
+    if (rejected.length > 0 || (accepted.length === 0 && info.rejected)) {
+      const rejectMsg = `رفض خادم البريد تسليم الرسالة إلى ${recipient} (${rejected.join(', ') || 'rejected'})`;
+      console.error(`[SMTP] ${rejectMsg}`);
+      return {
+        success: false,
+        error: rejectMsg,
+        emailText: text,
+        emailHtml: html,
+        recipient
+      };
+    }
+
+    console.log(`[SMTP] Email successfully delivered to ${recipient}! Message ID: ${info.messageId} (accepted: ${accepted.join(', ')})`);
     return {
       success: true,
       messageId: info.messageId,
       emailText: text,
       emailHtml: html,
-      recipient: params.email
+      recipient
     };
   } catch (err: any) {
-    console.error(`[SMTP] Delivery error to ${params.email}:`, err?.message || err);
+    console.error(`[SMTP] Delivery error to ${recipient}:`, err?.message || err);
     return {
       success: false,
       error: err?.message || 'SMTP delivery failed',
       emailText: text,
       emailHtml: html,
-      recipient: params.email
+      recipient
     };
   }
 }
@@ -296,17 +322,29 @@ export async function sendResetCodeEmailViaNodemailer(email: string, code: strin
     return { success: false, error: 'SMTP not configured' };
   }
 
+  const recipient = String(email || '').trim().toLowerCase();
+  if (!recipient || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
+    return { success: false, error: 'Invalid recipient email address' };
+  }
+
   try {
     const transporter = createSmtpTransporter(config);
-    await transporter.sendMail({
-      from: `"${config.fromName}" <${config.fromEmail || config.user}>`,
-      to: email,
+    const fromEmail = (config.fromEmail || config.user).trim();
+    const info = await transporter.sendMail({
+      from: `"${config.fromName}" <${fromEmail}>`,
+      to: recipient,
+      replyTo: fromEmail,
       subject,
       text,
       html
     });
+    const rejected = Array.isArray(info.rejected) ? info.rejected.map(String) : [];
+    if (rejected.length > 0) {
+      return { success: false, error: `SMTP rejected recipient ${recipient}` };
+    }
     return { success: true };
   } catch (err: any) {
+    console.error(`[SMTP] Error sending reset code to ${recipient}:`, err?.message || err);
     return { success: false, error: err.message };
   }
 }
@@ -374,19 +412,30 @@ export async function sendInquiryReplyEmailViaNodemailer(params: {
     return { success: false, error: 'SMTP password not configured' };
   }
 
+  const recipient = String(params.userEmail || '').trim().toLowerCase();
+  if (!recipient || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
+    return { success: false, error: 'Invalid recipient email address' };
+  }
+
   try {
     const transporter = createSmtpTransporter(config);
-    await transporter.sendMail({
-      from: `"${config.fromName}" <${config.fromEmail || config.user}>`,
-      to: params.userEmail,
+    const fromEmail = (config.fromEmail || config.user).trim();
+    const info = await transporter.sendMail({
+      from: `"${config.fromName}" <${fromEmail}>`,
+      to: recipient,
+      replyTo: fromEmail,
       subject,
       text,
       html
     });
-    console.log(`[SMTP] Successfully emailed inquiry reply to ${params.userEmail}`);
+    const rejected = Array.isArray(info.rejected) ? info.rejected.map(String) : [];
+    if (rejected.length > 0) {
+      return { success: false, error: `SMTP rejected recipient ${recipient}` };
+    }
+    console.log(`[SMTP] Successfully emailed inquiry reply to ${recipient}`);
     return { success: true };
   } catch (err: any) {
-    console.error(`[SMTP] Error sending inquiry reply to ${params.userEmail}:`, err?.message || err);
+    console.error(`[SMTP] Error sending inquiry reply to ${recipient}:`, err?.message || err);
     return { success: false, error: err?.message || 'SMTP delivery failed' };
   }
 }
@@ -411,6 +460,8 @@ export interface AdminNotificationParams {
   orderId?: string;
   invoiceNumber?: string;
   timestamp?: string;
+  customerEmailSent?: boolean;
+  customerEmailError?: string;
 }
 
 export async function sendAdminNotificationEmailViaNodemailer(
@@ -450,6 +501,12 @@ export async function sendAdminNotificationEmailViaNodemailer(
   const safePromo = params.promoCode ? `${escapeHtml(params.promoCode)}${params.discountPercent ? ` (خصم ${params.discountPercent}%)` : ''}` : 'بدون كود تخفيض';
   const safeInvoice = escapeHtml(params.invoiceNumber || params.orderId || `INV-${Date.now()}`);
 
+  const customerEmailStatusText = params.customerEmailSent === true
+    ? `تم إرسال مفتاح الترخيص إلى بريد العميل (${params.email}) بنجاح.`
+    : params.customerEmailSent === false
+    ? `لم يتم إرسال بريد للعميل (${params.email})${params.customerEmailError ? `: ${params.customerEmailError}` : ''}.`
+    : 'غير منطبق لهذا الحدث (تسجيل حساب تجريبي جديد).';
+
   const text = `إشعار إداري فوري - رفيق المعلم الجزائري\n` +
     `==========================================\n` +
     `الحدث: ${eventTitle}\n` +
@@ -470,7 +527,7 @@ export async function sendAdminNotificationEmailViaNodemailer(
     `تفاصيل الترخيص والمفتاح:\n` +
     `- مفتاح الترخيص: ${params.licenseKey || 'لا يوجد'}\n` +
     `- نوع الخطة: ${safePlan}\n` +
-    `- حالة الإشعار: تم إرسال مفتاح الترخيص إلى بريد العميل (${params.email}) بنجاح.\n\n` +
+    `- حالة إشعار العميل: ${customerEmailStatusText}\n\n` +
     `---\n` +
     `مرسل تلقائياً إلى: ${targetEmail}\n` +
     `نظام رفيق المعلم الجزائري الإداري`;
@@ -593,8 +650,12 @@ export async function sendAdminNotificationEmailViaNodemailer(
               </tr>
               <tr style="background: #fafafa;">
                 <td style="padding: 10px 16px; color: #64748b; font-weight: 600;">إشعار العميل:</td>
-                <td style="padding: 10px 16px; color: #059669; font-weight: 700;">
-                  ✅ تم إرسال مفتاح الترخيص إلى بريد الأستاذ (${safeEmail})
+                <td style="padding: 10px 16px; color: ${params.customerEmailSent === false ? '#dc2626' : '#059669'}; font-weight: 700;">
+                  ${params.customerEmailSent === true
+                    ? `✅ تم إرسال مفتاح الترخيص إلى بريد الأستاذ (${safeEmail})`
+                    : params.customerEmailSent === false
+                    ? `⚠️ لم يُرسل البريد إلى الأستاذ (${safeEmail})${params.customerEmailError ? ` — ${escapeHtml(params.customerEmailError)}` : ''}`
+                    : `ℹ️ تسجيل حساب جديد بدون إصدار مفتاح بعد`}
                 </td>
               </tr>
             </tbody>
