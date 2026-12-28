@@ -667,7 +667,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
         const remoteRevokedKeys = results.filter(r => r.success).map(r => r.key);
         const notFoundKeys = results.filter(r => r.notFound).map(r => r.key);
 
-        let message = `تم حذف حساب المعلم "${targetName}" (${targetEmail}) بنجاح.`;
+        let message = `تم حذف حساب "${targetName}" (${targetEmail}) بنجاح.`;
         if (remoteRevokedKeys.length > 0) {
           message += ` وتم إلغاء ${remoteRevokedKeys.length} ترخيص عبر LicenseSeat API: ${remoteRevokedKeys.join(', ')}`;
         }
@@ -2003,15 +2003,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
                                 </button>
                               )}
 
-                              {u.email !== 'abdallahbourrich66@gmail.com' && (
-                                <button
-                                  onClick={() => setUserToDelete(u)}
-                                  title="Delete Account"
-                                  className="p-1.5 bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 rounded-lg transition-colors"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              )}
+                              <button
+                                onClick={() => setUserToDelete(u)}
+                                title={u.role === 'admin' ? 'Delete Admin Account' : 'Delete Account'}
+                                className="p-1.5 bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 rounded-lg transition-colors"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
                             </div>
                           </td>
                         </tr>
@@ -4039,11 +4037,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ user, onLogout, 
               <div className="p-2 bg-rose-500/10 border border-rose-500/20 rounded-xl">
                 <Trash2 className="w-5 h-5" />
               </div>
-              <h3 className="text-base font-extrabold text-white">Delete Teacher Account</h3>
+              <h3 className="text-base font-extrabold text-white">
+                {userToDelete.role === 'admin' ? 'Delete Admin Account' : 'Delete Teacher Account'}
+              </h3>
             </div>
 
             <p className="text-xs text-slate-300 leading-relaxed">
-              Are you sure you want to permanently delete teacher account for <span className="font-bold text-white">"{userToDelete.fullName}"</span> ({userToDelete.email})? All associated LicenseSeat license key(s) will be revoked immediately before the account is removed.
+              Are you sure you want to permanently delete the {userToDelete.role === 'admin' ? 'admin' : 'teacher'} account for <span className="font-bold text-white">"{userToDelete.fullName}"</span> ({userToDelete.email})? All associated LicenseSeat license key(s) will be revoked immediately before the account is removed.
             </p>
 
             <div className="flex items-center justify-end gap-2.5 pt-2">

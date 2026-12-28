@@ -1254,10 +1254,6 @@ app.put("/api/admin/users/:email", async (req, res) => {
 });
 
 async function internalDeleteUser(cleanEmail: string) {
-  if (cleanEmail === 'abdallahbourrich66@gmail.com') {
-    return { status: 400, error: "لا يمكن حذف حساب المسؤول الرئيسي" };
-  }
-
   const user = dbUsers.get(cleanEmail);
   if (!user) {
     return { status: 404, error: "المستخدم غير موجود" };
