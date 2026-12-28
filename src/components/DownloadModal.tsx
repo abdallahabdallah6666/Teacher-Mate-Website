@@ -90,7 +90,7 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
         <div className="text-center space-y-3">
           <div className="w-14 h-14 rounded-2xl overflow-hidden shadow-sm mx-auto border border-slate-200 bg-white">
             <img
-              src="/assets/aistudio/1000034518_bfa9ca9b.png"
+              src="/assets/aistudio/App_icon_8b53c561.jpg"
               alt="Teacher Mate"
               className="w-full h-full object-cover"
             />

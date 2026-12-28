@@ -19,7 +19,7 @@ export const Footer: React.FC<FooterProps> = ({ lang, onNavigateToSection }) => 
             <div className="flex items-center space-x-3 rtl:space-x-reverse">
               <div className="w-10 h-10 rounded-xl overflow-hidden shadow-sm shrink-0 border border-blue-700/60 bg-white">
                 <img
-                  src="/assets/aistudio/1000034518_bfa9ca9b.png"
+                  src="/assets/aistudio/App_icon_8b53c561.jpg"
                   alt="Teacher Mate"
                   className="w-full h-full object-cover"
                 />

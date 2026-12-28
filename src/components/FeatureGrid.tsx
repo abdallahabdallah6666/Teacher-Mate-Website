@@ -335,7 +335,7 @@ export const FeatureGrid: React.FC<FeatureGridProps> = ({ lang }) => {
         <div className="text-center max-w-3xl mx-auto space-y-3.5">
           <div className="inline-flex items-center gap-2 px-3 py-1 bg-white rounded-full border border-slate-200 shadow-2xs text-xs font-bold uppercase tracking-wider text-[#1E3A8A]">
             <img
-              src="/assets/aistudio/1000034518_bfa9ca9b.png"
+              src="/assets/aistudio/App_icon_8b53c561.jpg"
               alt="Teacher Mate"
               className="w-4 h-4 rounded object-cover"
             />
